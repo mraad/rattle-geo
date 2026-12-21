@@ -1,0 +1,141 @@
+//! The pairs of segments that may meet, found as GEOS's `MCIndexNoder` finds them: by monotone chains in a tree.
+//! The first segment of a pair is in the chain that comes first in the tree, which is the first segment that
+//! GEOS gives to its `LineIntersector`.
+
+use crate::error::{Error, item};
+use geometry::envelope::Envelope;
+use index::tree::Tree;
+use robust::{Point, may_meet, quarter};
+use std::marker::Unconditional;
+
+/// A run of points, `points[first..end]`. Each line has two points or more, and no point twice in a row.
+#[derive(Clone, Copy)]
+pub struct Line {
+    pub first: usize,
+    pub end: usize,
+}
+
+/// Segments in a row that point to the same quarter, so that they can't cross each other.
+#[derive(Clone, Copy)]
+struct Chain {
+    line: usize,
+    first: usize,
+    last: usize,
+    envelope: Envelope,
+}
+
+/// A line, with its points in range.
+#[inline]
+pub fn line_at(lines: &[Line], points: &[Point], at: usize) -> Result<Line, Error>
+    ensures { (it : _) → result ≡ Ok it → (it.first + 2 ≤ it.end) × (it.end ≤ length points.now) }
+{
+    let it = item(lines, at)?;
+    if it.end >= 2 && it.first <= it.end - 2 && it.end <= points.len() { Ok(it) } else { Err(Error::Fault) }
+}
+
+fn chains_of(points: &[Point], lines: &[Line]) -> Result<Vec<Chain>, Error> {
+    let mut chains = Vec::new();
+    for line in 0..lines.len() {
+        let Line { first, end } = line_at(lines, points, line)?;
+        let mut start = first;
+        while start + 1 < end {
+            let wanted = quarter(points[start], points[start + 1]);
+            let mut last = start + 1;
+            while last + 1 < end && quarter(points[last], points[last + 1]) == wanted {
+                last += 1;
+            }
+            chains.push(Chain { line, first: start, last, envelope: Envelope::of_ends(points[start], points[last]) });
+            start = last;
+        }
+    }
+    Ok(chains)
+}
+
+/// Calls `act` with the line and the segment of each side of each pair of segments in two chains whose boxes
+/// meet. A segment is given by the place of its first point. It stops once `act` returns false.
+pub fn pairs(
+    points: &[Point],
+    lines: &[Line],
+    act: &mut (impl FnMut(usize, usize, usize, usize) -> Result<bool, Error> + Unconditional),
+) -> Result<(), Error> {
+    let chains = chains_of(points, lines)?;
+    let tree = Tree::new(&chains, |chain| chain.envelope);
+    let mut is_done = false;
+    tree.pairs(&mut |one, other| {
+        if is_done {
+            return Ok(false);
+        }
+        let (a, b) = (item(&chains, one)?, item(&chains, other)?);
+        if a.first >= a.last || a.last >= points.len() || b.first >= b.last || b.last >= points.len() {
+            return Err(Error::Fault);
+        }
+        halve(points, a.first, a.last, b.first, b.last, &mut |s, t| {
+            if !is_done && !act(a.line, s, b.line, t)? {
+                is_done = true;
+            }
+            Ok(())
+        })?;
+        Ok(!is_done)
+    })
+}
+
+/// Halves both, again and again, as GEOS's `MonotoneChain::computeOverlaps` does.
+fn halve(
+    points: &[Point],
+    first: usize,
+    last: usize,
+    other_first: usize,
+    other_last: usize,
+    act: &mut (impl FnMut(usize, usize) -> Result<(), Error> + Unconditional),
+) -> Result<(), Error>
+    requires { (first ≤ last) × (last < length points.now) }
+    requires other { (other_first ≤ other_last) × (other_last < length points.now) }
+{
+    if !may_meet(points[first], points[last], points[other_first], points[other_last]) {
+        return Ok(());
+    }
+    if last - first == 1 && other_last - other_first == 1 {
+        return act(first, other_first);
+    }
+    let (middle, other_middle) = (first + (last - first) / 2, other_first + (other_last - other_first) / 2);
+    for half in 0..2 {
+        let (from, to) = if half == 0 { (first, middle) } else { (middle, last) };
+        for other_half in 0..2 {
+            let (other_from, other_to) =
+                if other_half == 0 { (other_first, other_middle) } else { (other_middle, other_last) };
+            if from < to && other_from < other_to {
+                halve(points, from, to, other_from, other_to, act)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two lines that cross, and one far away: one pair, with the first line first.
+    #[partial]
+    #[test]
+    fn finds_the_pair_that_meets() {
+        let points = [
+            Point::new(0.0, 0.0),
+            Point::new(2.0, 2.0),
+            Point::new(0.0, 2.0),
+            Point::new(2.0, 0.0),
+            Point::new(9.0, 9.0),
+            Point::new(9.0, 10.0),
+        ];
+        let lines = [Line { first: 0, end: 2 }, Line { first: 2, end: 4 }, Line { first: 4, end: 6 }];
+        let mut found = Vec::new();
+        let result = pairs(&points, &lines, &mut |a, s, b, t| {
+            found.push((a, s, b, t));
+            Ok(true)
+        });
+        assert!(result.is_ok());
+        assert!(found.len() == 1);
+        let (a, _, b, _) = found[0];
+        assert!(a != b && a < 2 && b < 2);
+    }
+}

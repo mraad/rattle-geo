@@ -1,0 +1,409 @@
+//! The planar graph of the cut edges: each piece of a segment once, its ends as nodes, and the edges around each
+//! node counterclockwise from the x axis, in the order of GEOS's planar graphs.
+//!
+//! An edge `e` has two half-edges: `2 e` from its first node to its second, and `2 e + 1` back. A walk follows
+//! half-edges with a face on their left. At each node it takes the next half-edge clockwise from the one it
+//! came back by.
+
+use crate::chains::{Line, line_at};
+use crate::error::{Error, item, put};
+use core::cmp::Ordering;
+use geometry::envelope::Envelope;
+use geometry::key::{Key, key_of, point_of};
+use index::sort::sort;
+use index::tree::Tree;
+use robust::{Point, compare_angles, place_after, quarter};
+use rules::Place;
+
+/// No walk, face or node.
+pub const NONE: usize = usize::MAX;
+
+#[derive(Drop)]
+pub struct Graph {
+    pub nodes: Vec<Point>,
+    /// The two nodes of each edge, the one with the lower key first.
+    pub ends: Vec<(usize, usize)>,
+    /// Where the half-edges that leave each node start in `around`; one more at the end.
+    first: Vec<usize>,
+    around: Vec<usize>,
+    /// The place of each half-edge in `around`.
+    place: Vec<usize>,
+}
+
+/// The walks of a graph, each a closed run of half-edges.
+#[derive(Drop)]
+pub struct Walks {
+    /// The walk of each half-edge, or `NONE`.
+    pub label: Vec<usize>,
+    /// Where each walk starts in `items`; one more at the end.
+    pub first: Vec<usize>,
+    pub items: Vec<usize>,
+}
+
+impl Walks {
+    pub fn count(&self) -> usize {
+        self.first.len().saturating_sub(1)
+    }
+
+    /// The half-edges of a walk, as a range of `items`.
+    pub fn range(&self, walk: usize) -> Result<(usize, usize), Error>
+        ensures { (it : _) → result ≡ Ok it → (it.0 ≤ it.1) × (it.1 ≤ length self.now.items) }
+    {
+        let (start, end) = (item(&self.first, walk)?, item(&self.first, walk.checked_add(1).ok_or(Error::Fault)?)?);
+        if start <= end && end <= self.items.len() { Ok((start, end)) } else { Err(Error::Fault) }
+    }
+}
+
+/// The node at the far end of a half-edge, for the sort around a node.
+fn far(nodes: &[Point], ends: &[(usize, usize)], half: usize) -> Point {
+    let node = match ends.get(half / 2) {
+        Some(&(a, b)) => if half % 2 == 0 { b } else { a },
+        None => NONE,
+    };
+    match nodes.get(node) {
+        Some(&point) => point,
+        None => Point::new(f64::NAN, f64::NAN),
+    }
+}
+
+impl Graph {
+    /// The graph of these lines, as GEOS's `EdgeNodingBuilder` keeps them: a piece that starts or ends with no
+    /// length is left out.
+    pub fn new(points: &[Point], lines: &[Line]) -> Result<Graph, Error> {
+        let mut segments: Vec<(Key, Key)> = Vec::new();
+        for line in 0..lines.len() {
+            let Line { first, end } = line_at(lines, points, line)?;
+            if points[first].is_at(points[first + 1]) || (end - first > 2 && points[end - 1].is_at(points[end - 2])) {
+                continue;
+            }
+            for i in first..end - 1 {
+                let (a, b) = (key_of(points[i]), key_of(points[i + 1]));
+                if a != b {
+                    segments.push(if a < b { (a, b) } else { (b, a) });
+                }
+            }
+        }
+        segments.sort_unstable();
+        segments.dedup();
+        let mut keys: Vec<Key> = Vec::new();
+        for &(a, b) in &segments {
+            keys.push(a);
+            keys.push(b);
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut nodes = Vec::new();
+        for &key in &keys {
+            nodes.push(point_of(key));
+        }
+        let mut ends = Vec::new();
+        let mut first: Vec<usize> = vec![0; keys.len().checked_add(1).ok_or(Error::Fault)?];
+        for &(a, b) in &segments {
+            let (Ok(a), Ok(b)) = (keys.binary_search(&a), keys.binary_search(&b)) else {
+                return Err(Error::Fault);
+            };
+            ends.push((a, b));
+            for node in [a, b] {
+                let count = item(&first, node.checked_add(1).ok_or(Error::Fault)?)?;
+                put(&mut first, node + 1, count.saturating_add(1))?;
+            }
+        }
+        for node in 0..keys.len() {
+            let (before, count) = (item(&first, node)?, item(&first, node + 1)?);
+            put(&mut first, node + 1, count.saturating_add(before))?;
+        }
+        let halves = ends.len().checked_mul(2).ok_or(Error::Fault)?;
+        let mut around = vec![NONE; halves];
+        let mut filled = first.clone();
+        for half in 0..halves {
+            let (a, b) = item(&ends, half / 2)?;
+            let node = if half % 2 == 0 { a } else { b };
+            let at = item(&filled, node)?;
+            put(&mut around, at, half)?;
+            put(&mut filled, node, at.saturating_add(1))?;
+        }
+        for node in 0..keys.len() {
+            let (start, end) = (item(&first, node)?, item(&first, node + 1)?);
+            if start > end || end > around.len() {
+                return Err(Error::Fault);
+            }
+            let origin = item(&nodes, node)?;
+            sort(&mut around[start..end], &mut |h: &usize, k: &usize| {
+                matches!(compare_angles(origin, far(&nodes, &ends, *h), far(&nodes, &ends, *k)), Ok(Ordering::Less))
+            });
+        }
+        let mut place = vec![NONE; halves];
+        for at in 0..around.len() {
+            put(&mut place, around[at], at)?;
+        }
+        Ok(Graph { nodes, ends, first, around, place })
+    }
+
+    pub fn edges(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// The node where a half-edge starts.
+    pub fn from(&self, half: usize) -> Result<usize, Error> {
+        let (a, b) = item(&self.ends, half / 2)?;
+        Ok(if half % 2 == 0 { a } else { b })
+    }
+
+    /// The node where a half-edge ends.
+    pub fn to(&self, half: usize) -> Result<usize, Error> {
+        let (a, b) = item(&self.ends, half / 2)?;
+        Ok(if half % 2 == 0 { b } else { a })
+    }
+
+    pub fn point(&self, node: usize) -> Result<Point, Error> {
+        item(&self.nodes, node)
+    }
+
+    /// The half-edges that leave a node, as a range of `around`.
+    fn leaving(&self, node: usize) -> Result<(usize, usize), Error>
+        ensures { (it : _) → result ≡ Ok it → (it.0 < it.1) × (it.1 ≤ length self.now.around) }
+    {
+        let (start, end) = (item(&self.first, node)?, item(&self.first, node.checked_add(1).ok_or(Error::Fault)?)?);
+        if start < end && end <= self.around.len() { Ok((start, end)) } else { Err(Error::Fault) }
+    }
+
+    /// The half-edges that leave a node.
+    pub fn out(&self, node: usize) -> Result<&[usize], Error> {
+        let (start, end) = self.leaving(node)?;
+        Ok(&self.around[start..end])
+    }
+
+    /// The next half-edge of the walk, among those whose edge `is_wanted`: the first one clockwise from the way
+    /// back, at the node where this one ends.
+    pub fn next(&self, half: usize, is_wanted: &[bool]) -> Result<usize, Error> {
+        self.turn(half, is_wanted, true)
+    }
+
+    /// The same, where `is_wanted` says it of each half-edge, not of each edge.
+    pub fn next_half(&self, half: usize, is_wanted: &[bool]) -> Result<usize, Error> {
+        self.turn(half, is_wanted, false)
+    }
+
+    fn turn(&self, half: usize, is_wanted: &[bool], by_edge: bool) -> Result<usize, Error> {
+        let (start, end) = self.leaving(self.to(half)?)?;
+        let back = item(&self.place, half ^ 1)?;
+        if back < start || back >= end {
+            return Err(Error::Fault);
+        }
+        let (count, i) = (end - start, back - start);
+        for k in 0..count {
+            let k = k + 1;
+            let j = if i >= k { i - k } else { count - (k - i) };
+            let other = self.around[start + j];
+            if item(is_wanted, if by_edge { other / 2 } else { other })? {
+                return Ok(other);
+            }
+        }
+        Err(Error::Fault)
+    }
+
+    /// The walks through the edges that are wanted.
+    pub fn walks(&self, is_wanted: &[bool]) -> Result<Walks, Error> {
+        let halves = self.place.len();
+        let mut walks = Walks { label: vec![NONE; halves], first: Vec::new(), items: Vec::new() };
+        for half in 0..halves {
+            if !item(is_wanted, half / 2)? || item(&walks.label, half)? != NONE {
+                continue;
+            }
+            let walk = walks.first.len();
+            walks.first.push(walks.items.len());
+            let mut at = half;
+            for _ in 0..halves {
+                if item(&walks.label, at)? != NONE {
+                    break;
+                }
+                put(&mut walks.label, at, walk)?;
+                walks.items.push(at);
+                at = self.next(at, is_wanted)?;
+            }
+            if at != half {
+                return Err(Error::Fault);
+            }
+        }
+        walks.first.push(walks.items.len());
+        Ok(walks)
+    }
+
+    /// The closed ring of points of some half-edges in a row.
+    pub fn ring(&self, halves: &[usize]) -> Result<(Vec<f64>, Vec<f64>), Error> {
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        for &half in halves {
+            let point = self.point(self.from(half)?)?;
+            xs.push(robust::plain(point.x));
+            ys.push(robust::plain(point.y));
+        }
+        if let (Some(&x), Some(&y)) = (xs.first(), ys.first()) {
+            xs.push(x);
+            ys.push(y);
+        }
+        Ok((xs, ys))
+    }
+
+    /// The half-edge whose face on the left lies outside of all edges at a node with no other node to its left or
+    /// below on the same x: the last one counterclockwise that points up or right, or the last one of all.
+    fn outer_at(&self, node: usize) -> Result<usize, Error> {
+        let (start, end) = self.leaving(node)?;
+        let origin = self.point(node)?;
+        let mut outer = self.around[end - 1];
+        for at in start..end {
+            let half = self.around[at];
+            if quarter(origin, self.point(self.to(half)?)?) == 0 {
+                outer = half;
+            }
+        }
+        Ok(outer)
+    }
+}
+
+/// The faces of a graph with all its edges: a walk that turns counterclockwise bounds one, and the outer walk of
+/// each other part of the graph belongs to the face that holds it, or to none.
+#[derive(Drop)]
+pub struct Faces {
+    /// The face on the left of each half-edge, or `NONE` outside of all.
+    pub label: Vec<usize>,
+    /// Where the half-edges of each face start in `items`; one more at the end.
+    pub first: Vec<usize>,
+    pub items: Vec<usize>,
+}
+
+impl Faces {
+    pub fn count(&self) -> usize {
+        self.first.len().saturating_sub(1)
+    }
+
+    pub fn range(&self, face: usize) -> Result<(usize, usize), Error>
+        ensures { (it : _) → result ≡ Ok it → (it.0 ≤ it.1) × (it.1 ≤ length self.now.items) }
+    {
+        let (start, end) = (item(&self.first, face)?, item(&self.first, face.checked_add(1).ok_or(Error::Fault)?)?);
+        if start <= end && end <= self.items.len() { Ok((start, end)) } else { Err(Error::Fault) }
+    }
+}
+
+/// Where a point is in a closed ring.
+pub fn place_in_ring(p: Point, xs: &[f64], ys: &[f64]) -> Result<Place, Error> {
+    if xs.len() < 2 || ys.len() != xs.len() {
+        return Err(Error::Fault);
+    }
+    Ok(place_after(Place::Exterior, p, xs, ys, 0..xs.len() - 1)?)
+}
+
+pub fn faces(graph: &Graph) -> Result<Faces, Error> {
+    let all = vec![true; graph.edges()];
+    let walks = graph.walks(&all)?;
+    let count = walks.count();
+    // The parts of the graph, from the nodes in order: the first node of a part has the least key.
+    let mut part = vec![NONE; graph.nodes.len()];
+    let mut stack = Vec::new();
+    let mut is_outer = vec![false; count];
+    for start in 0..graph.nodes.len() {
+        if item(&part, start)? != NONE {
+            continue;
+        }
+        put(&mut part, start, start)?;
+        stack.push(start);
+        for _ in 0..graph.nodes.len() {
+            let Some(node) = stack.pop() else { break };
+            let (from, to) = graph.leaving(node)?;
+            for at in from..to {
+                let other = graph.to(graph.around[at])?;
+                if item(&part, other)? == NONE {
+                    put(&mut part, other, start)?;
+                    stack.push(other);
+                }
+            }
+        }
+        if !stack.is_empty() {
+            return Err(Error::Fault);
+        }
+        let outer = item(&walks.label, graph.outer_at(start)?)?;
+        put(&mut is_outer, outer, true)?;
+    }
+    // The face of each walk: its own if it bounds one, else the innermost one that holds it.
+    let mut rings = Vec::new();
+    for walk in 0..count {
+        let (start, end) = walks.range(walk)?;
+        rings.push(graph.ring(&walks.items[start..end])?);
+    }
+    let mut inner = Vec::new();
+    for walk in 0..count {
+        if !item(&is_outer, walk)? {
+            inner.push(walk);
+        }
+    }
+    let tree = Tree::new(&inner, |&walk| match rings.get(walk) {
+        Some((xs, ys)) => Envelope::of_points(xs, ys),
+        None => Envelope::NULL,
+    });
+    let mut face_of = vec![NONE; count];
+    for walk in 0..count {
+        if !item(&is_outer, walk)? {
+            put(&mut face_of, walk, walk)?;
+            continue;
+        }
+        let (start, _) = walks.range(walk)?;
+        let p = graph.point(graph.from(item(&walks.items, start)?)?)?;
+        let mut best = NONE;
+        tree.near(&Envelope::of_point(robust::plain(p.x), robust::plain(p.y)), &mut |k| {
+            let candidate = item(&inner, k)?;
+            let Some((xs, ys)) = rings.get(candidate) else { return Err(Error::Fault) };
+            if place_in_ring(p, xs, ys)? != Place::Interior {
+                return Ok(true);
+            }
+            // Of two faces that hold it, the inner one lies in the other.
+            let is_inner = best == NONE || {
+                let Some((bx, by)) = rings.get(best) else { return Err(Error::Fault) };
+                let q = Point::new(*xs.first().unwrap_or(&f64::NAN), *ys.first().unwrap_or(&f64::NAN));
+                place_in_ring(q, bx, by)? == Place::Interior
+            };
+            if is_inner {
+                best = candidate;
+            }
+            Ok(true)
+        })?;
+        put(&mut face_of, walk, best)?;
+    }
+    // Faces get the numbers of their walks, in order.
+    let mut number = vec![NONE; count];
+    let mut faces = 0;
+    for walk in 0..count {
+        if item(&face_of, walk)? == walk {
+            put(&mut number, walk, faces)?;
+            faces = faces.saturating_add(1);
+        }
+    }
+    let mut label = vec![NONE; walks.label.len()];
+    for half in 0..walks.label.len() {
+        let face = item(&face_of, walks.label[half])?;
+        if face != NONE {
+            put(&mut label, half, item(&number, face)?)?;
+        }
+    }
+    // The half-edges of each face, by a count of each.
+    let mut first: Vec<usize> = vec![0; faces.checked_add(1).ok_or(Error::Fault)?];
+    for half in 0..label.len() {
+        if label[half] != NONE {
+            let count = item(&first, label[half].checked_add(1).ok_or(Error::Fault)?)?;
+            put(&mut first, label[half] + 1, count.saturating_add(1))?;
+        }
+    }
+    for face in 0..faces {
+        let (before, count) = (item(&first, face)?, item(&first, face + 1)?);
+        put(&mut first, face + 1, count.saturating_add(before))?;
+    }
+    let mut items = vec![NONE; label.len()];
+    let mut filled = first.clone();
+    for half in 0..label.len() {
+        if label[half] != NONE {
+            let at = item(&filled, label[half])?;
+            put(&mut items, at, half)?;
+            put(&mut filled, label[half], at.saturating_add(1))?;
+        }
+    }
+    items.truncate(item(&first, faces)?);
+    Ok(Faces { label, first, items })
+}

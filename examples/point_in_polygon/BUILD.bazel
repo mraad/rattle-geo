@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "point_in_polygon",
+    o3 = True,
+    deps = [
+        "//examples/shapes",
+        "//geometry",
+        "//index",
+        "//relate",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,496 @@
+//! Whether a geometry is valid, as GEOS's `IsValidOp` says with its defaults: OGC rings, which may not touch
+//! themselves.
+
+use crate::chains::{Line, line_at, pairs};
+use crate::error::{Error, item, put};
+use core::cmp::Ordering;
+use geometry::geom::{Elem, Geom, Kind, Ring};
+use robust::{Meeting, Point, compare_angles, is_ccw, is_crossing, is_on_segment, meeting, place_after};
+use rules::Place;
+
+/// Whether a geometry is valid. Each member of a collection has to be, and they are checked in order, as GEOS
+/// may throw on one before it gets to the next.
+pub fn is_valid(geom: &Geom) -> Result<bool, Error> {
+    is_valid_range(geom, 0, geom.elems.len())
+}
+
+/// Whether the elements `elems[first..end]` are valid, which have to be whole ones.
+pub fn is_valid_range(geom: &Geom, first: usize, end: usize) -> Result<bool, Error> {
+    let mut at = first;
+    while at < end {
+        let elem = item(&geom.elems, at)?;
+        let last = if elem.kind == Kind::MultiPolygon { elem.end } else { at + 1 };
+        if !geom.is_finite && !are_finite(geom, at, last)? {
+            return Ok(false);
+        }
+        let is_good = match elem.kind {
+            Kind::Point | Kind::MultiPoint | Kind::MultiLine | Kind::Collection => true,
+            Kind::Line => elem.is_empty || has_points(geom, elem.first_ring, 2)?,
+            Kind::LinearRing => elem.is_empty || is_simple_ring(geom, elem.first_ring)?,
+            Kind::Polygon => is_valid_area(geom, at, at + 1)?,
+            // Its polygons are checked together.
+            Kind::MultiPolygon => is_valid_area(geom, at + 1, elem.end)?,
+        };
+        if !is_good {
+            return Ok(false);
+        }
+        at = if elem.kind == Kind::MultiPolygon && elem.end > at { elem.end } else { at + 1 };
+    }
+    Ok(true)
+}
+
+/// Whether the coordinates of `elems[first..end]` are finite.
+pub fn are_finite(geom: &Geom, first: usize, end: usize) -> Result<bool, Error> {
+    for at in first..end {
+        let elem = item(&geom.elems, at)?;
+        for number in 0..elem.rings {
+            let ring = ring_at(geom, ring_index(elem, number)?)?;
+            for i in 0..ring.len {
+                let at = ring.first + i;
+                if !geom.xs[at].is_finite() || !geom.ys[at].is_finite() {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A ring of a geometry, with its coordinates in range.
+#[inline]
+pub fn ring_at(geom: &Geom, at: usize) -> Result<Ring, Error>
+    ensures { (it : _) → result ≡ Ok it → (it.first + it.len ≤ length geom.now.xs) × (it.first + it.len ≤ length geom.now.ys) }
+{
+    let it = item(&geom.rings, at)?;
+    if it.first <= geom.xs.len() && it.len <= geom.xs.len() - it.first && geom.xs.len() == geom.ys.len() {
+        Ok(it)
+    } else {
+        Err(Error::Fault)
+    }
+}
+
+/// The place of a ring of an element.
+#[inline]
+pub fn ring_index(elem: Elem, number: usize) -> Result<usize, Error> {
+    elem.first_ring.checked_add(number).ok_or(Error::Fault)
+}
+
+/// A vertex of a ring, counted from its first.
+#[inline]
+pub fn vertex(geom: &Geom, ring: Ring, i: usize) -> Result<Point, Error> {
+    let at = ring.first.checked_add(i).ok_or(Error::Fault)?;
+    if i < ring.len { Ok(Point::new(item(&geom.xs, at)?, item(&geom.ys, at)?)) } else { Err(Error::Fault) }
+}
+
+/// Whether a ring has at least this many points that differ from the one before.
+fn has_points(geom: &Geom, ring: usize, wanted: usize) -> Result<bool, Error> {
+    let ring = ring_at(geom, ring)?;
+    let mut count = 0;
+    for i in 0..ring.len {
+        if count >= wanted {
+            return Ok(true);
+        }
+        if i == 0 || !vertex(geom, ring, i)?.is_at(vertex(geom, ring, i - 1)?) {
+            count += 1;
+        }
+    }
+    Ok(count >= wanted)
+}
+
+/// The rings of polygons, without points twice in a row, as the lines of GEOS's `PolygonTopologyAnalyzer`.
+#[derive(Drop)]
+struct Rings {
+    points: Vec<Point>,
+    lines: Vec<Line>,
+    /// For each line: its polygon, if that has holes, as GEOS keeps a `PolygonRing` only then.
+    polygon: Vec<Option<usize>>,
+}
+
+impl Rings {
+    fn add(&mut self, geom: &Geom, ring: usize, polygon: Option<usize>) -> Result<(), Error> {
+        let ring = ring_at(geom, ring)?;
+        let first = self.points.len();
+        for i in 0..ring.len {
+            let point = vertex(geom, ring, i)?;
+            if i == 0 || !point.is_at(vertex(geom, ring, i - 1)?) {
+                self.points.push(point);
+            }
+        }
+        let end = self.points.len();
+        // A ring without length has no segment, and too few points is checked before.
+        if end >= 2 && first <= end - 2 {
+            self.lines.push(Line { first, end });
+            self.polygon.push(polygon);
+        }
+        Ok(())
+    }
+}
+
+/// What the rings share, as far as validity goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Nothing,
+    /// They cross or overlap, or a ring touches itself.
+    Invalid,
+    /// Two rings of one polygon touch at two points, so the interior is cut in two.
+    Disconnected,
+}
+
+/// A point where two rings of one polygon touch. `low` comes before `high`.
+#[derive(Clone, Copy)]
+struct Touch {
+    low: usize,
+    high: usize,
+    point: Point,
+}
+
+/// Where rings meet: whether that is invalid, and where rings of a polygon touch.
+fn meetings(rings: &Rings) -> Result<(Found, Vec<Touch>), Error> {
+    let (points, lines) = (&rings.points, &rings.lines);
+    let mut found = Found::Nothing;
+    let mut touches: Vec<Touch> = Vec::new();
+    pairs(points, lines, &mut |i, s, j, t| {
+        let (a, b) = (line_at(lines, points, i)?, line_at(lines, points, j)?);
+        let is_same = i == j;
+        if is_same && s == t {
+            return Ok(true);
+        }
+        if s < a.first || s >= a.end - 1 || t < b.first || t >= b.end - 1 {
+            return Err(Error::Fault);
+        }
+        let (p0, p1, q0, q1) = (points[s], points[s + 1], points[t], points[t + 1]);
+        let point = match meeting(p0, p1, q0, q1)? {
+            Meeting::Apart => return Ok(true),
+            Meeting::Proper(_) | Meeting::Overlap(_, _) => {
+                found = Found::Invalid;
+                return Ok(false);
+            }
+            Meeting::Touch(point) => point,
+        };
+        if is_same {
+            // Neighbors share their end. Any other touch of a ring with itself is invalid.
+            let delta = if s > t { s - t } else { t - s };
+            if delta <= 1 || delta >= (a.end - a.first) - 2 {
+                return Ok(true);
+            }
+            found = Found::Invalid;
+            return Ok(false);
+        }
+        // A touch at the end of a segment is also one at the start of the next.
+        if point.is_at(p1) || point.is_at(q1) {
+            return Ok(true);
+        }
+        let p_before = if !point.is_at(p0) { p0 } else if s > a.first { points[s - 1] } else { item(points, a.end - 2)? };
+        let q_before = if !point.is_at(q0) { q0 } else if t > b.first { points[t - 1] } else { item(points, b.end - 2)? };
+        if is_crossing(point, [p_before, p1], [q_before, q1])? {
+            found = Found::Invalid;
+            return Ok(false);
+        }
+        let (Some(one), Some(other)) = (item(&rings.polygon, i)?, item(&rings.polygon, j)?) else {
+            return Ok(true);
+        };
+        if one != other {
+            return Ok(true);
+        }
+        let (low, high) = if i < j { (i, j) } else { (j, i) };
+        // shortcut: a search through all touches, slow if a polygon has very many; then sort them by ring.
+        for k in 0..touches.len() {
+            let touch = touches[k];
+            if touch.low == low && touch.high == high {
+                if !touch.point.is_at(point) {
+                    found = Found::Disconnected;
+                }
+                return Ok(true);
+            }
+        }
+        touches.push(Touch { low, high, point });
+        Ok(true)
+    })?;
+    Ok((found, touches))
+}
+
+/// Whether touches of holes make a cycle through two or more points, which cuts off part of the interior. As
+/// GEOS's `PolygonRing::findHoleCycleLocation`.
+fn has_hole_cycle(lines: usize, touches: &[Touch]) -> Result<bool, Error> {
+    // The touches of each ring, in the order of the other ring: (ring, other, point).
+    let mut ends: Vec<(usize, usize, Point)> = Vec::new();
+    for touch in touches {
+        ends.push((touch.low, touch.high, touch.point));
+        ends.push((touch.high, touch.low, touch.point));
+    }
+    ends.sort_by_key(|end| (end.0, end.1));
+    let mut first: Vec<usize> = vec![0; lines.checked_add(1).ok_or(Error::Fault)?];
+    for &(ring, _, _) in &ends {
+        if ring >= lines {
+            return Err(Error::Fault);
+        }
+        let count = item(&first, ring + 1)?;
+        put(&mut first, ring + 1, count.wrapping_add(1))?;
+    }
+    for ring in 0..lines {
+        let (before, count) = (item(&first, ring)?, item(&first, ring + 1)?);
+        put(&mut first, ring + 1, count.wrapping_add(before))?;
+    }
+    let none = usize::MAX;
+    let mut root = vec![none; lines];
+    let mut stack: Vec<(usize, Point)> = Vec::new();
+    for start in 0..lines {
+        if item(&root, start)? != none {
+            continue;
+        }
+        put(&mut root, start, start)?;
+        for k in item(&first, start)?..item(&first, start + 1)? {
+            let (_, other, point) = item(&ends, k)?;
+            put(&mut root, other, start)?;
+            stack.push((other, point));
+        }
+        // Each ring is put on the stack once for each touch at most.
+        for _ in 0..ends.len().saturating_add(1) {
+            let Some((ring, at)) = stack.pop() else { break };
+            for k in item(&first, ring)?..item(&first, ring.checked_add(1).ok_or(Error::Fault)?)? {
+                let (_, other, point) = item(&ends, k)?;
+                if point.is_at(at) {
+                    continue;
+                }
+                if item(&root, other)? == start {
+                    return Ok(true);
+                }
+                put(&mut root, other, start)?;
+                stack.push((other, point));
+            }
+        }
+        if !stack.is_empty() {
+            return Err(Error::Fault);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a linear ring has enough points and doesn't touch itself.
+fn is_simple_ring(geom: &Geom, ring: usize) -> Result<bool, Error> {
+    if !has_points(geom, ring, 4)? {
+        return Ok(false);
+    }
+    let mut rings = Rings { points: Vec::new(), lines: Vec::new(), polygon: Vec::new() };
+    rings.add(geom, ring, None)?;
+    Ok(meetings(&rings)?.0 == Found::Nothing)
+}
+
+/// Whether the polygons `elems[first..end]` make a valid polygon or multipolygon.
+fn is_valid_area(geom: &Geom, first: usize, end: usize) -> Result<bool, Error> {
+    let mut polygons: Vec<Elem> = Vec::new();
+    for at in first..end {
+        let elem = item(&geom.elems, at)?;
+        if elem.kind != Kind::Polygon {
+            return Err(Error::Fault);
+        }
+        polygons.push(elem);
+    }
+    for elem in &polygons {
+        for number in 0..elem.rings {
+            let ring = ring_at(geom, ring_index(*elem, number)?)?;
+            if ring.len > 0 && !has_points(geom, ring_index(*elem, number)?, 4)? {
+                return Ok(false);
+            }
+        }
+    }
+    let mut rings = Rings { points: Vec::new(), lines: Vec::new(), polygon: Vec::new() };
+    for number in 0..polygons.len() {
+        let elem = polygons[number];
+        let polygon = if elem.rings > 1 { Some(number) } else { None };
+        for ring in 0..elem.rings {
+            rings.add(geom, ring_index(elem, ring)?, polygon)?;
+        }
+    }
+    let (found, touches) = meetings(&rings)?;
+    if found == Found::Invalid {
+        return Ok(false);
+    }
+    for elem in &polygons {
+        if !are_holes_inside(geom, *elem)? || are_holes_nested(geom, *elem)? {
+            return Ok(false);
+        }
+    }
+    if polygons.len() > 1 && are_shells_nested(geom, &polygons)? {
+        return Ok(false);
+    }
+    Ok(found == Found::Nothing && !has_hole_cycle(rings.lines.len(), &touches)?)
+}
+
+/// Whether each hole lies in its shell.
+fn are_holes_inside(geom: &Geom, polygon: Elem) -> Result<bool, Error> {
+    if polygon.rings <= 1 {
+        return Ok(true);
+    }
+    let shell = ring_at(geom, polygon.first_ring)?;
+    for number in 1..polygon.rings {
+        let hole = ring_at(geom, ring_index(polygon, number)?)?;
+        if hole.len == 0 {
+            continue;
+        }
+        if shell.len == 0 || !shell.envelope.covers(&hole.envelope) {
+            return Ok(false);
+        }
+        if !is_ring_nested(geom, ring_index(polygon, number)?, polygon.first_ring)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a hole lies in another one.
+fn are_holes_nested(geom: &Geom, polygon: Elem) -> Result<bool, Error> {
+    // shortcut: each pair of holes, slow for a polygon with thousands of them; then a tree, as in GEOS.
+    for one in 1..polygon.rings {
+        let hole = ring_at(geom, ring_index(polygon, one)?)?;
+        for other in 1..polygon.rings {
+            let outer = ring_at(geom, ring_index(polygon, other)?)?;
+            if one == other || hole.len == 0 || outer.len == 0 || !outer.envelope.covers(&hole.envelope) {
+                continue;
+            }
+            if is_ring_nested(geom, ring_index(polygon, one)?, ring_index(polygon, other)?)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the shell of a polygon lies in another polygon, and not in one of its holes.
+fn are_shells_nested(geom: &Geom, polygons: &[Elem]) -> Result<bool, Error> {
+    // shortcut: each pair of polygons, slow for many thousands; then a tree, as in GEOS.
+    for one in polygons {
+        for other in polygons {
+            if one.first_ring == other.first_ring || one.is_empty || other.is_empty {
+                continue;
+            }
+            if !other.envelope.covers(&one.envelope) {
+                continue;
+            }
+            if is_nested_in(geom, *one, *other)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// As GEOS's `IndexedNestedPolygonTester::findNestedPoint`.
+fn is_nested_in(geom: &Geom, polygon: Elem, outer: Elem) -> Result<bool, Error> {
+    let shell = ring_at(geom, polygon.first_ring)?;
+    for i in 0..2 {
+        match place_in(geom, outer, vertex(geom, shell, i)?)? {
+            Place::Exterior => return Ok(false),
+            Place::Interior => return Ok(true),
+            Place::Boundary => {}
+        }
+    }
+    let outer_shell = ring_at(geom, outer.first_ring)?;
+    if outer_shell.len == 0 || !is_ring_nested(geom, polygon.first_ring, outer.first_ring)? {
+        return Ok(false);
+    }
+    for number in 1..outer.rings {
+        let hole = ring_at(geom, ring_index(outer, number)?)?;
+        if hole.len > 0
+            && hole.envelope.covers(&shell.envelope)
+            && is_ring_nested(geom, polygon.first_ring, ring_index(outer, number)?)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Where a point is in a polygon, from a ray through all its rings, as GEOS's `IndexedPointInAreaLocator`.
+fn place_in(geom: &Geom, polygon: Elem, p: Point) -> Result<Place, Error> {
+    let mut place = Place::Exterior;
+    for number in 0..polygon.rings {
+        let ring = ring_at(geom, ring_index(polygon, number)?)?;
+        if ring.len < 2 {
+            continue;
+        }
+        let (xs, ys) = (&geom.xs[ring.first..ring.first + ring.len], &geom.ys[ring.first..ring.first + ring.len]);
+        place = place_after(place, p, xs, ys, 0..ring.len - 1)?;
+        if place == Place::Boundary {
+            return Ok(place);
+        }
+    }
+    Ok(place)
+}
+
+/// Whether a ring lies inside another, which it may touch but not cross. As GEOS's
+/// `PolygonTopologyAnalyzer::isRingNested`.
+fn is_ring_nested(geom: &Geom, test: usize, target: usize) -> Result<bool, Error> {
+    let (test, target) = (ring_at(geom, test)?, ring_at(geom, target)?);
+    let (xs, ys) = (&geom.xs[target.first..target.first + target.len], &geom.ys[target.first..target.first + target.len]);
+    let len = target.len;
+    if len < 4 || test.len < 2 {
+        return Err(Error::Fault);
+    }
+    let p0 = vertex(geom, test, 0)?;
+    match place_after(Place::Exterior, p0, xs, ys, 0..len - 1)? {
+        Place::Exterior => return Ok(false),
+        Place::Interior => return Ok(true),
+        Place::Boundary => {}
+    }
+    let mut i = 1;
+    while i < test.len - 1 && vertex(geom, test, i)?.is_at(p0) {
+        i += 1;
+    }
+    let p1 = vertex(geom, test, i)?;
+    // The segment of the target that holds p0, or the next one if p0 is where it ends.
+    let mut index = None;
+    for k in 0..len - 1 {
+        let (a, b) = (vertex(geom, target, k)?, vertex(geom, target, k + 1)?);
+        if is_on_segment(p0, a, b)? {
+            index = Some(if p0.is_at(b) { k + 1 } else { k });
+            break;
+        }
+    }
+    let Some(index) = index else {
+        return Err(Error::Throws);
+    };
+    // The ring has four points or more that differ, so these loops end.
+    let mut before = index;
+    for _ in 0..len {
+        if !vertex(geom, target, before)?.is_at(p0) {
+            break;
+        }
+        before = if before == 0 { len - 2 } else { before - 1 };
+    }
+    let mut after = index.checked_add(1).ok_or(Error::Fault)?;
+    for _ in 0..len {
+        if !vertex(geom, target, after)?.is_at(p0) {
+            break;
+        }
+        after = if after >= len - 2 { 0 } else { after + 1 };
+    }
+    let (mut previous, mut next) = (vertex(geom, target, before)?, vertex(geom, target, after)?);
+    if previous.is_at(p0) || next.is_at(p0) {
+        return Err(Error::Fault);
+    }
+    // The interior is to the right of a clockwise ring.
+    if is_ccw(xs, ys)? {
+        (previous, next) = (next, previous);
+    }
+    is_interior_segment(p0, previous, next, p1)
+}
+
+fn is_angle_greater(origin: Point, p: Point, q: Point) -> Result<bool, Error> {
+    Ok(compare_angles(origin, p, q)? == Ordering::Greater)
+}
+
+/// Whether `p` lies strictly after `low` and not after `high`, counterclockwise.
+fn is_between(origin: Point, p: Point, low: Point, high: Point) -> Result<bool, Error> {
+    Ok(is_angle_greater(origin, p, low)? && !is_angle_greater(origin, p, high)?)
+}
+
+/// Whether the segment from a node to `b` is in the interior, which lies to the right of the corner from
+/// `a0` through the node to `a1`. As GEOS's `PolygonNodeTopology::isInteriorSegment`.
+fn is_interior_segment(node: Point, a0: Point, a1: Point, b: Point) -> Result<bool, Error> {
+    let (mut low, mut high, mut is_interior_between) = (a0, a1, true);
+    if is_angle_greater(node, low, high)? {
+        (low, high, is_interior_between) = (a1, a0, false);
+    }
+    Ok(is_between(node, b, low, high)? == is_interior_between)
+}

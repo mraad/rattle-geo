@@ -1,0 +1,39 @@
+//! Rattle without geometry: what a contract says, and what a build then proves.
+//!
+//! The build fails if one of these functions can panic, run forever or break its promise. Try it: add 2
+//! instead of 1 in `count`, or take `0 < whole` out of the `requires` of `share`.
+#![targets("x86_64-linux")]
+
+/// `ensures` promises something about the result. Here it is that this is exactly the count of the spec, in specs/Lib.antt.
+/// The loop needs an invariant, in proofs/Invariants.antt.
+#[total]
+fn count(marks: &[bool]) -> usize
+    ensures { result ≡ specs.count marks.now }
+{
+    let mut found = 0;
+    for &mark in marks {
+        if mark {
+            found += 1;
+        }
+    }
+    found
+}
+
+/// `requires` is the caller's part. Nothing checks it when the program runs, since each caller has to prove it.
+#[total]
+fn share(part: usize, whole: usize) -> usize
+    requires { (0 < whole) × (part ≤ whole) × (whole ≤ 1000000) }
+    ensures { result ≤ 100 }
+{
+    part * 100 / whole
+}
+
+/// Output is the one thing that a total function can't do.
+#[unconfined]
+fn main() {
+    let marks = [true, false, true, true, false, false, true, true];
+    let found = count(&marks);
+    println!("{} of {} marks are set", found, marks.len());
+    // The build proves what `share` requires here, from the list above and the promise of `count`.
+    println!("that is {} percent", share(found, marks.len()));
+}

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 300" width="600" height="300" role="img" font-family="Helvetica, Arial, sans-serif" text-anchor="middle">
+<title>Data flow from coordinates to an answer</title>
+<defs><marker id="h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#334155"/></marker></defs>
+<rect width="600" height="300" fill="#ffffff"/>
+<rect x="20" y="20" width="160" height="54" rx="6" fill="#eff6ff" stroke="#2563eb"/>
+<text x="100.0" y="43" font-size="14" font-weight="bold" fill="#0f172a">Coordinates</text>
+<text x="100.0" y="62" font-size="12" font-weight="normal" fill="#475569">your program</text>
+<rect x="220" y="20" width="160" height="54" rx="6" fill="#eff6ff" stroke="#2563eb"/>
+<text x="300.0" y="43" font-size="14" font-weight="bold" fill="#0f172a">Builder</text>
+<text x="300.0" y="62" font-size="12" font-weight="normal" fill="#475569">checks the rings</text>
+<rect x="420" y="20" width="160" height="54" rx="6" fill="#eff6ff" stroke="#2563eb"/>
+<text x="500.0" y="43" font-size="14" font-weight="bold" fill="#0f172a">Geom</text>
+<text x="500.0" y="62" font-size="12" font-weight="normal" fill="#475569">read-only arrays</text>
+<path d="M180 47 L218 47" stroke="#334155" stroke-width="1.5" fill="none" marker-end="url(#h)"/>
+<path d="M380 47 L418 47" stroke="#334155" stroke-width="1.5" fill="none" marker-end="url(#h)"/>
+<rect x="420" y="130" width="160" height="54" rx="6" fill="#eff6ff" stroke="#2563eb"/>
+<text x="500.0" y="153" font-size="14" font-weight="bold" fill="#0f172a">relate</text>
+<text x="500.0" y="172" font-size="12" font-weight="normal" fill="#475569">predicate or matrix</text>
+<rect x="220" y="130" width="160" height="54" rx="6" fill="#eff6ff" stroke="#2563eb"/>
+<text x="300.0" y="153" font-size="14" font-weight="bold" fill="#0f172a">repair</text>
+<text x="300.0" y="172" font-size="12" font-weight="normal" fill="#475569">optional step</text>
+<rect x="420" y="230" width="160" height="54" rx="6" fill="#f0fdf4" stroke="#15803d"/>
+<text x="500.0" y="253" font-size="14" font-weight="bold" fill="#0f172a">Answer</text>
+<text x="500.0" y="272" font-size="12" font-weight="normal" fill="#475569">true, false, matrix, error</text>
+<path d="M520 74 L520 128" stroke="#334155" stroke-width="1.5" fill="none" marker-end="url(#h)"/>
+<path d="M440 74 L382 132" stroke="#334155" stroke-width="1.5" fill="none" marker-end="url(#h)"/>
+<path d="M380 157 L418 157" stroke="#334155" stroke-width="1.5" fill="none" marker-end="url(#h)"/>
+<path d="M500 184 L500 228" stroke="#334155" stroke-width="1.5" fill="none" marker-end="url(#h)"/>
+<text x="100" y="152" font-size="12" font-weight="normal" fill="#475569">The new Geom</text>
+<text x="100" y="168" font-size="12" font-weight="normal" fill="#475569">goes to relate.</text>
+
+</svg>

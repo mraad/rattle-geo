@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Order
+pub mod Early
+pub mod Ends
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use drop_of_length-le
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, not, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, inl, inr, refl
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some, take_next
+from native.List use elements, get_elem?, lengths
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+from RattleLanguage.Target use address_space
+from Rattle.rules.crate.needs use odd_ones-loop-i-preserved-goal, odd_ones-returns-clause-parity-goal
+from Rattle.rules.crate.proofs.Ends use Holds, popped, pushed
+from Rattle.rules.specs use at, is_odd
+from native.List use get_elem?-eq-get_or, take, take_of_length-le
+
+pub odd_ones-loop-i-preserved {𝓁} : odd_ones-loop-i-preserved-goal {𝓁}
+odd_ones-loop-i-preserved known =
+    subst (λ i. Holds known.if-eq.odd i sorted) (sym next)
+      (elim known.if-eq.branch [
+        inl way ↦
+          let is_last : get_elem? odd (length odd - 1) ≡ Some x =
+            grind_qf (known.eq.ensures.value, known.last.ensures.value, known.deref.ensures.value, way.if-eq.is) in
+          subst (λ it. Holds it (known.loop-i.i + 1) sorted) (sym (way.odd-is ∙ way.pop.ensures.rest))
+            (popped odd known.loop-i.i sorted x known.loop-i.invariant known.element-sorted.is is_last)
+        | inr way ↦
+          let is_new : 0 < length odd → at odd (length odd - 1) ≢ x = λ some same.
+            let there : get_elem? odd (length odd - 1) ≡ Some x =
+              get_elem?-eq-get_or odd 0 omega ∙ ap (λ it. Some it) same in
+            grind_qf (known.eq.ensures.value, known.last.ensures.value, some, known.deref.ensures.value, way.if-eq.is, there)
+          in
+          subst (λ it. Holds it (known.loop-i.i + 1) sorted) (sym (way.odd-is ∙ way.push.ensures.value))
+            (pushed odd known.loop-i.i sorted x known.loop-i.invariant known.element-sorted.is is_new)
+      ])
+  where
+    sorted : List ℕ
+    sorted = known.args.sorted.now
+    odd : List ℕ
+    odd = known.loop-i.odd
+    x : ℕ
+    x = known.element-sorted.value
+    next : (known.loop-i.i + 1) % address_space known.target ≡ known.loop-i.i + 1
+    next = grind
+
+pub odd_ones-returns-clause-parity {𝓁} : odd_ones-returns-clause-parity-goal {𝓁}
+odd_ones-returns-clause-parity known k =
+    known.loop-i.invariant.0 k ∙ ap (is_odd k) (take_of_length-le known.args.sorted.now omega)
+
+pub ruleset default_tactic = (with_elements, drop_next, drop_of_length-le)

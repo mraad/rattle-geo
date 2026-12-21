@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 285" width="600" height="285" role="img" font-family="Helvetica, Arial, sans-serif" text-anchor="middle">
+<title>The build checks proofs and the parity tests compare answers with GEOS</title>
+<defs><marker id="h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#334155"/></marker></defs>
+<rect width="600" height="285" fill="#ffffff"/>
+<rect x="220" y="15" width="160" height="54" rx="6" fill="#eff6ff" stroke="#2563eb"/>
+<text x="300.0" y="38" font-size="14" font-weight="bold" fill="#0f172a">Rattle source</text>
+<text x="300.0" y="57" font-size="12" font-weight="normal" fill="#475569">library code</text>
+<rect x="30" y="115" width="240" height="54" rx="6" fill="#eff6ff" stroke="#2563eb"/>
+<text x="150.0" y="138" font-size="14" font-weight="bold" fill="#0f172a">Build</text>
+<text x="150.0" y="157" font-size="12" font-weight="normal" fill="#475569">checks the proofs</text>
+<rect x="330" y="115" width="240" height="54" rx="6" fill="#eff6ff" stroke="#2563eb"/>
+<text x="450.0" y="138" font-size="14" font-weight="bold" fill="#0f172a">Parity tests</text>
+<text x="450.0" y="157" font-size="12" font-weight="normal" fill="#475569">compare with GEOS 3.15.1</text>
+<rect x="30" y="215" width="240" height="54" rx="6" fill="#f0fdf4" stroke="#15803d"/>
+<text x="150.0" y="238" font-size="14" font-weight="bold" fill="#0f172a">Safe behavior</text>
+<text x="150.0" y="257" font-size="12" font-weight="normal" fill="#475569">no panic, no undefined behavior</text>
+<rect x="330" y="215" width="240" height="54" rx="6" fill="#fff7ed" stroke="#c2410c"/>
+<text x="450.0" y="238" font-size="14" font-weight="bold" fill="#0f172a">Equal answers</text>
+<text x="450.0" y="257" font-size="12" font-weight="normal" fill="#475569">shown by tests, not by proof</text>
+<path d="M260 69 L170 113" stroke="#334155" stroke-width="1.5" fill="none" marker-end="url(#h)"/>
+<path d="M340 69 L430 113" stroke="#334155" stroke-width="1.5" fill="none" marker-end="url(#h)"/>
+<path d="M150 169 L150 213" stroke="#334155" stroke-width="1.5" fill="none" marker-end="url(#h)"/>
+<path d="M450 169 L450 213" stroke="#334155" stroke-width="1.5" fill="none" marker-end="url(#h)"/>
+
+</svg>

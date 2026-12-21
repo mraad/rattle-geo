@@ -1,0 +1,89 @@
+-- An early answer is also the last one: no further update can change it.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, ltb, max, not, refl, true, ℕ,
+    ◌&&◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.rules.crate.proofs.Order use Update, raise_all
+from Rattle.rules.specs use
+    a_outside, all_match, any_exceeds, at, b_outside, crosses_unequal, early, limit, meets, overlaps, raise, some_of,
+    symbol_matches, value, when
+from Rattle.rules.types use
+    Contains, CoveredBy, Covers, Crosses, Disjoint, Equals, Intersects, Overlaps, Pattern, Rule, Touches, Within
+from native.List use get_or, get_or-set-ne, get_or-set_same, length-set, set, set_of_length-le
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Below : List ℕ → List ℕ → Type 0
+Below m n = (k : ℕ) → at m k ≤ at n k
+
+pub raise_above : (i dim : ℕ) (m : List ℕ) → Below m (raise i dim m)
+raise_above i dim m k =
+    let cases : (i < length m) ⊎ (length m ≤ i) = omega in
+    elim cases [
+      inl inside ↦
+        elim (same_or_not i k) [
+          inl same ↦
+            subst (λ j. at m j ≤ at (raise i dim m) j) same
+              (rw (get_or-set_same m i (max (at m i) dim) 0 inside) omega)
+          | inr apart ↦ rw (get_or-set-ne m i k (max (at m i) dim) 0 apart) omega
+        ]
+      | inr outside ↦ rw (set_of_length-le m i (max (at m i) dim) outside) omega
+    ]
+
+pub raise_all_above : (us : List Update) (m : List ℕ) → Below m (raise_all us m)
+raise_all_above [] m k = omega
+raise_all_above (u ∷ us) m k =
+    omega (raise_above u.cell u.dim m k, raise_all_above us (raise u.cell u.dim m) k)
+
+pub raise_all_length : (us : List Update) (m : List ℕ) → length (raise_all us m) ≡ length m
+raise_all_length [] m = refl
+raise_all_length (u ∷ us) m =
+    raise_all_length us (raise u.cell u.dim m) ∙ length-set m u.cell (max (at m u.cell) u.dim)
+
+-- A symbol whose limit is passed can't match any more. 255 is the highest dimension that a cell can hold.
+pub passed : (symbol d e : ℕ) → d ≤ e → e ≤ 255 → ltb (limit symbol) d ≡ true → symbol_matches symbol e ≡ false
+passed symbol d e up small over = grind
+
+pub exceeded :
+    (symbols m n : List ℕ) → length m ≡ length n → Below m n → ((k : ℕ) → at n k ≤ 255)
+    → any_exceeds symbols m ≡ true
+    → all_match symbols n ≡ false
+exceeded [] m n _ _ _ over = grind
+exceeded (_ ∷ _) [] n _ _ _ over = grind
+exceeded (_ ∷ _) (_ ∷ _) [] long _ _ _ = grind
+exceeded (s ∷ symbols) (d ∷ m) (e ∷ n) long up small over =
+    let first : d ≤ e = up 0 in
+    let first_small : e ≤ 255 = small 0 in
+    let rest_long : length m ≡ length n = omega long in
+    let rest : any_exceeds symbols m ≡ true → all_match symbols n ≡ false =
+      exceeded symbols m n rest_long (λ k. up (suc k)) (λ k. small (suc k))
+    in
+    grind_qf (passed s d e first first_small, rest, over)
+
+pub final :
+    (rule : Rule) (m n : List ℕ) (a b : ℕ) (answer : Bool)
+    → length m ≡ length n
+    → Below m n
+    → ((k : ℕ) → at n k ≤ 255)
+    → early rule m a b ≡ Some answer
+    → value rule n a b ≡ answer
+final Intersects m n a b _ _ up _ known = grind_qf (up 0, up 1, up 3, up 4, known)
+final Disjoint m n a b _ _ up _ known = grind_qf (up 0, up 1, up 3, up 4, known)
+final Equals m n a b _ _ up _ known = grind_qf (up 2, up 5, up 6, up 7, known)
+final Touches m n a b _ _ up _ known = grind_qf (up 0, known)
+final Crosses m n a b _ _ up _ known = grind_qf (up 0, up 2, up 6, known)
+final Within m n a b _ _ up _ known = grind_qf (up 2, up 5, known)
+final Contains m n a b _ _ up _ known = grind_qf (up 6, up 7, known)
+final Overlaps m n a b _ _ up _ known = grind_qf (up 0, up 2, up 6, known)
+final Covers m n a b _ _ up _ known = grind_qf (up 6, up 7, known)
+final CoveredBy m n a b _ _ up _ known = grind_qf (up 2, up 5, known)
+final (Pattern pattern) m n a b _ long up small known =
+    grind_qf (exceeded pattern.symbols m n long up small, known)
+
+pub early_is_final :
+    (rule : Rule) (us : List Update) (m : List ℕ) (a b : ℕ) (answer : Bool)
+    → ((k : ℕ) → at (raise_all us m) k ≤ 255)
+    → early rule m a b ≡ Some answer
+    → value rule (raise_all us m) a b ≡ answer
+early_is_final rule us m a b answer small known =
+    final rule m (raise_all us m) a b answer (sym (raise_all_length us m)) (raise_all_above us m) small known

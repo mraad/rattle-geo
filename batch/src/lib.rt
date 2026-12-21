@@ -1,0 +1,152 @@
+//! One question about many pairs of geometries, on many threads.
+//!
+//! Each thread gets a block of pairs, and is the only one that writes their answers. So the answers don't depend on how
+//! many threads there are. The program ends if Linux refuses a thread, as it does without memory.
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use geometry::geom::Geom;
+use relate::engine::{self, Error, Predicate};
+use rules::Matrix;
+use std::marker::Unconditional;
+use std::thread;
+
+pub type Pair<'a> = (&'a Geom, &'a Geom);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Threads {
+    Exactly(usize),
+    /// Fewer if there is little work.
+    AtMost(usize),
+}
+
+/// What starting a thread costs, as counted by `work`. It takes about 15 microseconds on a Xeon 8559C, and this
+/// much work takes 10 for `intersects` and 30 for `relate`.
+const START: usize = 4000;
+
+/// What a call costs besides its vertices.
+const CALL: usize = 200;
+
+pub fn test(predicate: Predicate, pairs: &[Pair<'_>], threads: Threads) -> Vec<Result<bool, Error>> {
+    ask(pairs, threads_for(pairs, threads), Err(Error::Fault), &|a, b| engine::test(predicate, a, b))
+}
+
+pub fn relate(pairs: &[Pair<'_>], threads: Threads) -> Vec<Result<Matrix, Error>> {
+    ask(pairs, threads_for(pairs, threads), Err(Error::Fault), &|a, b| engine::relate(a, b))
+}
+
+pub fn relate_pattern(pattern: &[u8], pairs: &[Pair<'_>], threads: Threads) -> Vec<Result<bool, Error>> {
+    ask(pairs, threads_for(pairs, threads), Err(Error::Fault), &|a, b| engine::relate_pattern(a, b, pattern))
+}
+
+/// With n threads a batch takes about `work / n + START * n`, which is least where n * n is `work / START`.
+fn threads_for(pairs: &[Pair<'_>], threads: Threads) -> usize {
+    match threads {
+        Threads::Exactly(threads) => threads,
+        Threads::AtMost(threads) => threads.min((work(pairs) / START).isqrt()),
+    }
+}
+
+/// About how long pairs take: their vertices, and some more for each call.
+fn work(pairs: &[Pair<'_>]) -> usize {
+    let mut all = 0_usize;
+    for &pair in pairs {
+        all = all.saturating_add(work_of(pair));
+    }
+    all
+}
+
+fn work_of((a, b): Pair<'_>) -> usize {
+    a.xs.len().saturating_add(b.xs.len()).saturating_add(CALL)
+}
+
+/// How many pairs from the start have this much work.
+fn cut(pairs: &[Pair<'_>], share: usize) -> usize
+    ensures { result ≤ length pairs.now }
+{
+    let mut all = 0_usize;
+    for i in 0..pairs.len() {
+        if all >= share {
+            return i;
+        }
+        all = all.saturating_add(work_of(pairs[i]));
+    }
+    pairs.len()
+}
+
+/// `unset` is what an answer is before its thread writes it.
+fn ask<T: Copy + Send + Sync>(
+    pairs: &[Pair<'_>],
+    threads: usize,
+    unset: T,
+    act: &(impl Fn(&Geom, &Geom) -> T + Sync + Unconditional),
+) -> Vec<T> {
+    let mut answers = vec![unset; pairs.len()];
+    thread::scope(|scope| {
+        let (mut pairs, mut answers) = (pairs, answers.as_mut_slice());
+        let mut left = work(pairs);
+        // Blocks with about the same work. This thread takes the last one.
+        for others in 1..threads {
+            if pairs.is_empty() {
+                break;
+            }
+            let share = (left / (threads - others + 1)).max(1);
+            let count = cut(pairs, share).min(answers.len());
+            let (block, more) = pairs.split_at(count);
+            let (to, more_answers) = answers.split_at_mut(count);
+            (pairs, answers) = (more, more_answers);
+            left = left.saturating_sub(work(block));
+            scope.spawn(move || fill(block, to, act));
+        }
+        fill(pairs, answers, act);
+    });
+    answers
+}
+
+fn fill<T: Copy>(pairs: &[Pair<'_>], answers: &mut [T], act: &(impl Fn(&Geom, &Geom) -> T + Unconditional)) {
+    for (answer, &(a, b)) in answers.iter_mut().zip(pairs) {
+        *answer = act(a, b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geometry::geom::{Builder, Kind};
+
+    fn point(x: f64) -> Geom
+        panics_only_if { ⊤ }
+    {
+        let mut to = Builder::new();
+        to.begin(Kind::Point);
+        to.ring();
+        to.vertex(x, 0.0);
+        to.end();
+        match to.finish() {
+            Ok(geom) => geom,
+            Err(_) => panic!("this is a point"),
+        }
+    }
+
+    #[test]
+    fn each_answer_is_at_its_place()
+        panics_only_if { ⊤ }
+    {
+        let (zero, one) = (point(0.0), point(1.0));
+        for count in 0..20_usize {
+            let mut pairs: Vec<Pair<'_>> = Vec::new();
+            for i in 0..count {
+                pairs.push((&zero, if i % 3 == 0 { &zero } else { &one }));
+            }
+            // More threads than pairs, and blocks that don't come out even.
+            for threads in [0, 1, 2, 3, 7, 40, usize::MAX] {
+                let answers = ask(&pairs, threads, Err(Error::Fault), &|a, b| engine::test(Predicate::Equals, a, b));
+                assert!(answers.len() == count);
+                for (i, &answer) in answers.iter().enumerate() {
+                    assert!(answer == Ok(i % 3 == 0));
+                }
+            }
+            assert!(threads_for(&pairs, Threads::AtMost(8)) <= 1);
+        }
+    }
+}

@@ -1,0 +1,143 @@
+//! The box around a geometry. NaN and infinity end up where GEOS puts them, so the order of the
+//! comparisons matters.
+
+use robust::{Point, Real, plain};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Envelope {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+fn in_order(a: f64, b: f64) -> (f64, f64) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+impl Envelope {
+    pub const NULL: Envelope = Envelope { min_x: f64::NAN, max_x: f64::NAN, min_y: f64::NAN, max_y: f64::NAN };
+
+    /// A NaN leaves no trace here, unlike in a point. If all values are NaN, the box is infinite.
+    pub fn of_points(xs: &[f64], ys: &[f64]) -> Envelope {
+        let (inf, low) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut all = Envelope { min_x: inf, max_x: low, min_y: inf, max_y: low };
+        for (&x, &y) in xs.iter().zip(ys) {
+            all.include(Envelope::of_point(x, y));
+        }
+        if all.min_x > all.max_x {
+            (all.min_x, all.max_x) = (all.max_x, all.min_x);
+        }
+        if all.min_y > all.max_y {
+            (all.min_y, all.max_y) = (all.max_y, all.min_y);
+        }
+        all
+    }
+
+    #[inline]
+    pub fn include(&mut self, other: Envelope) {
+        if self.is_null() {
+            *self = other;
+            return;
+        }
+        if other.min_x < self.min_x {
+            self.min_x = other.min_x;
+        }
+        if other.max_x > self.max_x {
+            self.max_x = other.max_x;
+        }
+        if other.min_y < self.min_y {
+            self.min_y = other.min_y;
+        }
+        if other.max_y > self.max_y {
+            self.max_y = other.max_y;
+        }
+    }
+
+    #[inline]
+    pub fn is_null(&self) -> bool {
+        self.max_x.is_nan()
+    }
+
+    /// The box of a segment. With a NaN it meets no other box.
+    #[inline]
+    pub fn of_ends(a: Point, b: Point) -> Envelope {
+        let (min_x, max_x) = in_order(plain(a.x), plain(b.x));
+        let (min_y, max_y) = in_order(plain(a.y), plain(b.y));
+        Envelope { min_x, max_x, min_y, max_y }
+    }
+
+    /// What is in both boxes, if they meet.
+    #[inline]
+    pub fn shared(&self, other: &Envelope) -> Envelope {
+        Envelope {
+            min_x: self.min_x.max(other.min_x),
+            max_x: self.max_x.min(other.max_x),
+            min_y: self.min_y.max(other.min_y),
+            max_y: self.max_y.min(other.max_y),
+        }
+    }
+
+    #[inline]
+    pub fn of_point(x: f64, y: f64) -> Envelope {
+        Envelope { min_x: x, max_x: x, min_y: y, max_y: y }
+    }
+
+    /// Twice the center.
+    #[inline]
+    pub fn middle(&self) -> (f64, f64) {
+        let sum = (Real::new(self.min_x) + Real::new(self.max_x), Real::new(self.min_y) + Real::new(self.max_y));
+        (plain(sum.0), plain(sum.1))
+    }
+
+    /// False if one is null.
+    #[inline]
+    pub fn meets(&self, other: &Envelope) -> bool {
+        other.min_x <= self.max_x
+            && other.max_x >= self.min_x
+            && other.min_y <= self.max_y
+            && other.max_y >= self.min_y
+    }
+
+    #[inline]
+    pub fn holds(&self, x: f64, y: f64) -> bool {
+        self.min_x <= x && x <= self.max_x && self.min_y <= y && y <= self.max_y
+    }
+
+    /// Whether a ray from a point to the right can touch what is inside.
+    #[inline]
+    pub fn meets_ray(&self, x: f64, y: f64) -> bool {
+        x <= self.max_x && self.min_y <= y && y <= self.max_y
+    }
+
+    #[inline]
+    pub fn has_corner(&self, x: f64, y: f64) -> bool {
+        (x == self.min_x || x == self.max_x) && (y == self.min_y || y == self.max_y)
+    }
+
+    #[inline]
+    pub fn covers_an_axis_of(&self, other: &Envelope) -> bool {
+        (other.min_x >= self.min_x && other.max_x <= self.max_x)
+            || (other.min_y >= self.min_y && other.max_y <= self.max_y)
+    }
+
+    /// False if one is null.
+    #[inline]
+    pub fn covers(&self, other: &Envelope) -> bool {
+        other.min_x >= self.min_x
+            && other.max_x <= self.max_x
+            && other.min_y >= self.min_y
+            && other.max_y <= self.max_y
+    }
+
+    #[inline]
+    pub fn equals(&self, other: &Envelope) -> bool {
+        if self.is_null() {
+            return other.is_null();
+        }
+        other.min_x == self.min_x
+            && other.max_x == self.max_x
+            && other.min_y == self.min_y
+            && other.max_y == self.max_y
+    }
+}

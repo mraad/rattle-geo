@@ -1,0 +1,369 @@
+//! Sets of points. With a NaN, the order that GEOS sorts points by contradicts itself: a NaN is equal to any
+//! number. What `std::set` and `std::map` then find depends on the shape of their tree, so it is copied here.
+
+use core::cmp::Ordering;
+use crate::geom::Geom;
+use crate::key::{Key, compare_points};
+use rules::odd_ones;
+
+#[derive(Drop)]
+pub enum Points {
+    Sorted(Vec<Key>),
+    Tree(Tree),
+}
+
+impl Points {
+    /// `with_nan` has to be set if there is a NaN in these points, or in any that `has` will look for.
+    pub fn new(points: Vec<Key>, with_nan: bool) -> Points {
+        if !with_nan {
+            return Points::sorted(points);
+        }
+        let mut tree = Tree::new();
+        for i in 0..points.len() {
+            let found = tree.place_for(points[i]);
+            tree.insert(points[i], found);
+        }
+        Points::Tree(tree)
+    }
+
+    /// The same for a set that GEOS fills from a whole list at once.
+    pub fn from_list(points: Vec<Key>, with_nan: bool) -> Points {
+        if !with_nan {
+            return Points::sorted(points);
+        }
+        let mut tree = Tree::new();
+        for i in 0..points.len() {
+            let found = tree.place_before(NIL, points[i]);
+            tree.insert(points[i], found);
+        }
+        Points::Tree(tree)
+    }
+
+    /// The points that are an end of an odd number of lines.
+    pub fn line_boundary(geom: &Geom, with_nan: bool) -> Points {
+        let mut ends = geom.line_ends();
+        if !with_nan {
+            ends.sort_unstable();
+            return Points::Sorted(odd_ones(&ends));
+        }
+        let mut tree = Tree::new();
+        for i in 0..ends.len() {
+            let end = ends[i];
+            match tree.find(end) {
+                Some(at) => {
+                    let is_in = !tree.node(at).is_in;
+                    tree.set_in(at, is_in);
+                }
+                None => {
+                    let found = tree.place_before(tree.lower_bound(end), end);
+                    let at = tree.insert(end, found);
+                    tree.set_in(at, true);
+                }
+            }
+        }
+        Points::Tree(tree)
+    }
+
+    fn sorted(mut points: Vec<Key>) -> Points {
+        points.sort_unstable();
+        points.dedup();
+        Points::Sorted(points)
+    }
+
+    #[inline]
+    pub fn has(&self, point: Key) -> bool {
+        match self {
+            Points::Sorted(points) => points.binary_search(&point).is_ok(),
+            Points::Tree(tree) => match tree.find(point) {
+                Some(at) => tree.node(at).is_in,
+                None => false,
+            },
+        }
+    }
+
+    pub fn list(&self) -> Vec<Key> {
+        let mut all = Vec::new();
+        match self {
+            Points::Sorted(points) => all.extend_from_slice(points),
+            Points::Tree(tree) => {
+                for node in &tree.nodes {
+                    if node.is_in {
+                        all.push(node.point);
+                    }
+                }
+            }
+        }
+        all
+    }
+}
+
+const NIL: usize = usize::MAX;
+const LEFT: bool = false;
+const RIGHT: bool = true;
+
+#[derive(Clone, Copy)]
+struct Node {
+    point: Key,
+    /// A point of a boundary is out again if an even number of lines end there.
+    is_in: bool,
+    parent: usize,
+    left: usize,
+    right: usize,
+    is_red: bool,
+}
+
+/// What `NIL` stands for.
+const NOWHERE: Node = Node { point: 0, is_in: false, parent: NIL, left: NIL, right: NIL, is_red: false };
+
+impl Node {
+    fn below(&self, side: bool) -> usize {
+        if side == LEFT { self.left } else { self.right }
+    }
+}
+
+/// The red-black tree of GNU's C++ library.
+///
+/// Each walk along its links takes at most as many steps as there are nodes. A tree never needs more, so this
+/// changes nothing. It shows that the walk ends, with no proof that the links form a tree.
+#[derive(Drop)]
+pub struct Tree {
+    nodes: Vec<Node>,
+    root: usize,
+}
+
+/// Where a new point goes, or the one that stands for it already.
+enum Found {
+    Below(usize, bool),
+    Same(usize),
+}
+
+impl Tree {
+    fn new() -> Tree {
+        Tree { nodes: Vec::new(), root: NIL }
+    }
+
+    fn node(&self, at: usize) -> Node {
+        if at < self.nodes.len() { self.nodes[at] } else { NOWHERE }
+    }
+
+    fn set_in(&mut self, at: usize, is_in: bool) {
+        if at < self.nodes.len() {
+            self.nodes[at].is_in = is_in;
+        }
+    }
+
+    fn paint(&mut self, at: usize, is_red: bool) {
+        if at < self.nodes.len() {
+            self.nodes[at].is_red = is_red;
+        }
+    }
+
+    fn set_parent(&mut self, at: usize, parent: usize) {
+        if at < self.nodes.len() {
+            self.nodes[at].parent = parent;
+        }
+    }
+
+    /// For `NIL`, this sets the root.
+    fn set_below(&mut self, at: usize, side: bool, to: usize) {
+        if at == NIL {
+            self.root = to;
+        } else if at < self.nodes.len() {
+            if side == LEFT {
+                self.nodes[at].left = to;
+            } else {
+                self.nodes[at].right = to;
+            }
+        }
+    }
+
+    fn is_below(&self, at: usize, point: Key) -> bool {
+        compare_points(self.node(at).point, point) == Ordering::Less
+    }
+
+    fn is_above(&self, at: usize, point: Key) -> bool {
+        compare_points(point, self.node(at).point) == Ordering::Less
+    }
+
+    /// The first node that isn't below a point.
+    fn lower_bound(&self, point: Key) -> usize {
+        let (mut at, mut best) = (self.root, NIL);
+        for _step in 0..self.nodes.len() {
+            if at == NIL {
+                break;
+            }
+            if self.is_below(at, point) {
+                at = self.node(at).right;
+            } else {
+                best = at;
+                at = self.node(at).left;
+            }
+        }
+        best
+    }
+
+    fn find(&self, point: Key) -> Option<usize> {
+        let at = self.lower_bound(point);
+        if at == NIL || self.is_above(at, point) { None } else { Some(at) }
+    }
+
+    /// The last node on one side.
+    fn outermost(&self, start: usize, side: bool) -> usize {
+        let mut at = start;
+        for _step in 0..self.nodes.len() {
+            let next = self.node(at).below(side);
+            if next == NIL {
+                break;
+            }
+            at = next;
+        }
+        at
+    }
+
+    fn previous(&self, start: usize) -> usize {
+        let left = self.node(start).left;
+        if left != NIL {
+            return self.outermost(left, RIGHT);
+        }
+        let (mut at, mut parent) = (start, self.node(start).parent);
+        for _step in 0..self.nodes.len() {
+            if parent == NIL || self.node(parent).left != at {
+                break;
+            }
+            at = parent;
+            parent = self.node(at).parent;
+        }
+        parent
+    }
+
+    fn place_for(&self, point: Key) -> Found {
+        let (mut at, mut parent, mut side) = (self.root, NIL, LEFT);
+        for _step in 0..self.nodes.len() {
+            if at == NIL {
+                break;
+            }
+            parent = at;
+            side = !self.is_above(at, point);
+            at = self.node(at).below(side);
+        }
+        let before = if parent != NIL && side == LEFT { self.previous(parent) } else { parent };
+        if before == NIL || self.is_below(before, point) { Found::Below(parent, side) } else { Found::Same(before) }
+    }
+
+    /// The same with a hint that the point comes right before `next`, or last if that is `NIL`.
+    fn place_before(&self, next: usize, point: Key) -> Found {
+        if next == NIL {
+            let last = self.outermost(self.root, RIGHT);
+            if last != NIL && self.is_below(last, point) {
+                return Found::Below(last, RIGHT);
+            }
+        } else if self.is_above(next, point) {
+            let before = self.previous(next);
+            if before == NIL {
+                return Found::Below(next, LEFT);
+            }
+            if self.is_below(before, point) {
+                if self.node(before).right != NIL {
+                    return Found::Below(next, LEFT);
+                }
+                return Found::Below(before, !self.is_above(before, point));
+            }
+        }
+        self.place_for(point)
+    }
+
+    fn insert(&mut self, point: Key, found: Found) -> usize {
+        let (parent, side) = match found {
+            Found::Same(at) => return at,
+            Found::Below(parent, side) => (parent, side),
+        };
+        let new = self.nodes.len();
+        self.nodes.push(Node { point, is_in: true, parent, left: NIL, right: NIL, is_red: true });
+        self.set_below(parent, side, new);
+        self.balance(new);
+        new
+    }
+
+    fn balance(&mut self, new: usize) {
+        let mut at = new;
+        for _step in 0..self.nodes.len() {
+            let mut parent = self.node(at).parent;
+            if at == self.root || !self.node(parent).is_red {
+                break;
+            }
+            let top = self.node(parent).parent;
+            let side = if self.node(top).left == parent { LEFT } else { RIGHT };
+            let uncle = self.node(top).below(!side);
+            self.paint(top, true);
+            if self.node(uncle).is_red {
+                self.paint(parent, false);
+                self.paint(uncle, false);
+                at = top;
+                continue;
+            }
+            if self.node(parent).below(!side) == at {
+                self.rotate(parent, side);
+                (at, parent) = (parent, at);
+            }
+            self.paint(parent, false);
+            self.rotate(top, !side);
+        }
+        self.paint(self.root, false);
+    }
+
+    /// Moves a node down to one side, and what is on its other side up.
+    fn rotate(&mut self, at: usize, side: bool) {
+        let up = self.node(at).below(!side);
+        let parent = self.node(at).parent;
+        let middle = self.node(up).below(side);
+        self.set_below(at, !side, middle);
+        self.set_parent(middle, at);
+        self.set_parent(up, parent);
+        self.set_below(parent, if self.node(parent).left == at { LEFT } else { RIGHT }, up);
+        self.set_below(up, side, at);
+        self.set_parent(at, up);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key::key_of;
+    use robust::Point;
+
+    /// How many black nodes each way down has. This panics if a link, a color or the order is wrong.
+    #[partial]
+    fn check(tree: &Tree, at: usize, parent: usize, seen: &mut Vec<Key>) -> usize {
+        if at == NIL {
+            return 1;
+        }
+        let node = tree.node(at);
+        assert!(node.parent == parent);
+        assert!(!(node.is_red && tree.node(parent).is_red));
+        let left = check(tree, node.left, at, seen);
+        assert!(seen.is_empty() || compare_points(seen[seen.len() - 1], node.point) == Ordering::Less);
+        seen.push(node.point);
+        let right = check(tree, node.right, at, seen);
+        assert!(left == right);
+        if node.is_red { left } else { left.wrapping_add(1) }
+    }
+
+    /// Too few cases of the parity tests have a tree with enough points for each kind of rotation.
+    #[partial]
+    #[test]
+    fn links_stay_a_red_black_tree() {
+        for step in [1_u32, 37, 100] {
+            let mut tree = Tree::new();
+            let mut x = 0_u32;
+            for count in 1..101_usize {
+                x = x.wrapping_add(step) % 101;
+                let point = key_of(Point::new(f64::from(x), 0.0));
+                let found = tree.place_for(point);
+                tree.insert(point, found);
+                let mut seen = Vec::new();
+                check(&tree, tree.root, NIL, &mut seen);
+                assert!(seen.len() == count);
+            }
+        }
+    }
+}

@@ -1,0 +1,155 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Fits
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, inl, inr, length, refl, ◌≡◌
+from Rattle.geometry.crate.needs use
+    geom-impl-Builder-begin-invariant_of-self-goal, geom-impl-Builder-end-invariant_of-self-2-goal,
+    geom-impl-Builder-end-invariant_of-self-3-goal,
+    geom-impl-Builder-end_ring-invariant_of-self-goal, geom-impl-Builder-ring-invariant_of-self-goal,
+    geom-impl-Builder-vertex-invariant_of-self-goal
+from Rattle.geometry.crate.proofs.Fits use
+    Below, below_push, below_take, elems_push, elems_set, rings_push, rings_set, through_slice
+from Rattle.geometry.specs use ElemsFit, RingsFit
+from native.List use get_elem?, length-append, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub geom-impl-Builder-begin-invariant_of-self {𝓁} : geom-impl-Builder-begin-invariant_of-self-goal {𝓁}
+geom-impl-Builder-begin-invariant_of-self known =
+    let self = known.borrow-note.new in
+    let it = known.ranges-returned-self.self-invariant in
+    let longer : length known.borrow-push-2.new ≡ length self.elems + 1 =
+      ap length known.push-2.ensures.value ∙ length-append self.elems _ in
+    let at : known.len-at.result ≡ length self.elems = known.len-at.ensures.value in
+    let rings : known.len.result ≡ length self.rings = known.len.ensures.value in
+    record {
+      same_length = it.same_length;
+      rings_fit = it.rings_fit;
+      elems_fit =
+        subst (λ l. ElemsFit l (length self.rings)) (sym known.push-2.ensures.value)
+          (elems_push self.elems (length self.rings) _ it.elems_fit (omega at, omega at, omega rings));
+      are_open =
+        subst (λ l. Below l (length known.borrow-push-2.new)) (sym known.push.ensures.value)
+          (below_push self.nesting (length self.elems) _ known.len-at.result it.are_open (omega longer)
+            (omega (longer, at)));
+    }
+
+pub geom-impl-Builder-ring-invariant_of-self {𝓁} : geom-impl-Builder-ring-invariant_of-self-goal {𝓁}
+geom-impl-Builder-ring-invariant_of-self known =
+    let self = known.args.self.old in
+    let it = known.ranges.self-invariant in
+    let longer : length known.borrow-push.new ≡ length self.rings + 1 =
+      ap length known.push.ensures.value ∙ length-append self.rings _ in
+    let elems : ElemsFit known.match-last.self-elems (length known.borrow-push.new)
+        × (length known.match-last.self-elems ≡ length self.elems) =
+      elim known.match-last.branch [
+        inl way ↦
+          (λ i elem found.
+             let old = it.elems_fit i elem (ap (λ l. get_elem? l i) (sym way.self-elems-is) ∙ found) in
+             (old.0, omega (old.1, ap length way.self-elems-is), omega (old.2, longer)),
+           ap length way.self-elems-is)
+        | inr way ↦
+          let at = way.in-Some.field-0.now in
+          let found : get_elem? self.elems at ≡ Some way.element-value.value =
+            grind (way.element-value.is, way.deref-elem.ensures.value) in
+          let old = it.elems_fit at way.element-value.value found in
+          let is : known.match-last.self-elems ≡ set self.elems at _ =
+            way.self-elems-is ∙ through_slice way.end-value way.deref_mut.ensures.before way.deref_mut.ensures.after in
+          (subst (λ l. ElemsFit l (length known.borrow-push.new)) (sym is)
+             (elems_set self.elems (length self.rings) _ at _ it.elems_fit (omega longer)
+               (old.0, old.1, omega (old.2, longer))),
+           ap length is ∙ length-set self.elems at _)
+      ] in
+    record {
+      same_length = it.same_length;
+      rings_fit =
+        subst (λ l. RingsFit l (length self.xs)) (sym known.push.ensures.value)
+          (rings_push self.rings (length self.xs) _ it.rings_fit (omega known.len.ensures.value));
+      elems_fit = elems.0;
+      are_open = λ i at found. omega (it.are_open i at found, elems.1);
+    }
+
+pub geom-impl-Builder-vertex-invariant_of-self {𝓁} : geom-impl-Builder-vertex-invariant_of-self-goal {𝓁}
+geom-impl-Builder-vertex-invariant_of-self known =
+    let self = known.args.self.old in
+    let it = known.ranges.self-invariant in
+    let at = known.len-rings.result - 1 in
+    let found : get_elem? self.rings at ≡ Some known.element-value.value =
+      grind (known.element-value.is, known.deref-ring.ensures.value) in
+    let old = it.rings_fit at known.element-value.value found in
+    let is : known.borrow-deref_mut.new ≡ set self.rings at _ =
+      through_slice known.end-value known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let same : length known.borrow-deref_mut.new ≡ length self.rings = ap length is ∙ length-set self.rings at _ in
+    let xs : length known.borrow-push.new ≡ length self.xs + 1 =
+      ap length known.push.ensures.value ∙ length-append self.xs _ in
+    let ys : length known.borrow-push-2.new ≡ length self.ys + 1 =
+      ap length known.push-2.ensures.value ∙ length-append self.ys _ in
+    record {
+      same_length = omega (xs, ys, it.same_length);
+      rings_fit =
+        subst (λ l. RingsFit l (length known.borrow-push.new)) (sym is)
+          (rings_set self.rings (length self.xs) _ at _ it.rings_fit (omega xs) (omega (old, xs)));
+      elems_fit = λ i elem is_at. let one = it.elems_fit i elem is_at in (one.0, one.1, omega (one.2, same));
+      are_open = it.are_open;
+    }
+
+pub geom-impl-Builder-end-invariant_of-self-2 {𝓁} : geom-impl-Builder-end-invariant_of-self-2-goal {𝓁}
+geom-impl-Builder-end-invariant_of-self-2 known =
+    let self = known.args.self.old in
+    let it = known.ranges.self-invariant in
+    record {
+      same_length = it.same_length;
+      rings_fit = it.rings_fit;
+      elems_fit = it.elems_fit;
+      are_open =
+        subst (λ l. Below l (length self.elems)) (sym known.pop.ensures.rest)
+          (below_take self.nesting (length self.elems) (length self.nesting - 1) it.are_open);
+    }
+
+pub geom-impl-Builder-end-invariant_of-self-3 {𝓁} : geom-impl-Builder-end-invariant_of-self-3-goal {𝓁}
+geom-impl-Builder-end-invariant_of-self-3 known =
+    let self = known.borrow-end_rings.new in
+    let first = known.args.self.old in
+    let it = known.ranges-returned-self.self-invariant in
+    let kept = known.end_rings.ensures.value in
+    let at = known.in-Some.field-0 in
+    let found : get_elem? first.elems at ≡ Some known.element-value.value =
+      grind (known.element-value.is, known.deref-elem.ensures.value) in
+    let old = known.ranges.self-invariant.elems_fit at known.element-value.value found in
+    let end : known.len-end.result ≡ length first.elems = known.len-end.ensures.value in
+    let elems : length self.elems ≡ length first.elems = ap length kept.0 in
+    let is : known.borrow-deref_mut.new ≡ set self.elems at _ =
+      through_slice known.end-value known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let same : length known.borrow-deref_mut.new ≡ length self.elems = ap length is ∙ length-set self.elems at _ in
+    record {
+      same_length = it.same_length;
+      rings_fit = it.rings_fit;
+      elems_fit =
+        subst (λ l. ElemsFit l (length self.rings)) (sym is)
+          (elems_set self.elems (length self.rings) _ at _ it.elems_fit omega
+            (omega (old.0, old.1, end), omega (end, elems), omega (old.2, kept.2)));
+      are_open = λ i n is_at. omega (it.are_open i n is_at, same);
+    }
+
+pub geom-impl-Builder-end_ring-invariant_of-self {𝓁} : geom-impl-Builder-end_ring-invariant_of-self-goal {𝓁}
+geom-impl-Builder-end_ring-invariant_of-self known =
+    let self = known.args.self.old in
+    let it = known.ranges.self-invariant in
+    let at = known.args.i in
+    let found : get_elem? self.rings at ≡ Some known.element-value.value =
+      grind (known.element-value.is, known.deref-ring.ensures.value) in
+    let old = it.rings_fit at known.element-value.value found in
+    let is : known.borrow-deref_mut.new ≡ set self.rings at _ =
+      through_slice known.end-value known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let same : length known.borrow-deref_mut.new ≡ length self.rings = ap length is ∙ length-set self.rings at _ in
+    record {
+      same_length = it.same_length;
+      rings_fit =
+        subst (λ l. RingsFit l (length self.xs)) (sym is)
+          (rings_set self.rings (length self.xs) _ at _ it.rings_fit omega old);
+      elems_fit = λ i elem is_at. let one = it.elems_fit i elem is_at in (one.0, one.1, omega (one.2, same));
+      are_open = it.are_open;
+    }

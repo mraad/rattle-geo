@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from RattleGenerated.Prelude use length, ⊤, ◌≡◌
+from Rattle.node.crate.given use
+    around-add_section-given, around-corners-given, around-edges-given, around-fill-given, around-places-given
+
+abbrev pub around-places {𝓁} : around-places-given {𝓁, _}
+around-places = record {
+  loop-of = λ _. ⊤;
+  loop-i = λ now. length now.all ≡ length now.all-initial;
+  loop-edge = λ _. ⊤;
+}
+
+abbrev pub around-edges {𝓁} : around-edges-given {𝓁, _}
+around-edges = record {
+  loop-start = λ now. now.start ≤ length now.sections.now;
+  loop-start-measure = λ now. length now.sections - now.start;
+  loop-end = λ now. (now.end-initial ≤ now.end) × (now.end ≤ length now.sections.now);
+  loop-end-measure = λ now. length now.sections - now.end;
+  loop-section = λ _. ⊤;
+}
+
+abbrev pub around-fill {𝓁} : around-fill-given {𝓁, _}
+around-fill = record {
+  loop-start = λ now. now.start ≤ length now.all.old;
+  loop-start-measure = λ now. length now.all - now.start;
+  loop-step = λ now. length now.all.old ≡ length now.all-initial.old;
+}
+
+abbrev pub around-add_section {𝓁} : around-add_section-given {𝓁, _}
+around-add_section = record {
+  loop-step = λ now. length now.all.old ≡ length now.all-initial.old;
+}
+
+abbrev pub around-corners {𝓁} : around-corners-given {𝓁, _}
+around-corners = record {
+  loop-shell = λ now. now.shell ≤ now.len;
+  loop-shell-measure = λ now. now.len - now.shell;
+  loop-i = λ _. ⊤;
+  loop-step = λ _. ⊤;
+}

@@ -1,0 +1,110 @@
+//! The boxes along one line, for a line or ring that many points are looked up on.
+
+use geometry::envelope::Envelope;
+use std::marker::Unconditional;
+use std::ops::Range;
+
+ghost { from native.List use get_elem? };
+
+const SEGMENTS: usize = 8;
+
+/// The boxes of each few segments in a row of one line, and of each few boxes in a row, up to the top.
+#[derive(Drop)]
+pub struct Strip {
+    levels: Vec<Vec<Envelope>>,
+    /// How many segments the line has.
+    segments: usize,
+    ghost has_level: { 0 < length levels },
+}
+
+impl Strip {
+    /// None if the line is too short to gain from it. The line can't have a NaN.
+    pub fn new(xs: &[f64], ys: &[f64]) -> Option<Strip> {
+        if xs.len() <= SEGMENTS + 1 || xs.len() != ys.len() {
+            return None;
+        }
+        let segments = xs.len() - 1;
+        let mut lowest = Vec::new();
+        let mut first = 0;
+        while first < segments {
+            let last = if segments - first < SEGMENTS { segments } else { first + SEGMENTS };
+            lowest.push(Envelope::of_points(&xs[first..last + 1], &ys[first..last + 1]));
+            first = last;
+        }
+        let mut levels = Vec::new();
+        let mut level = lowest;
+        while level.len() > SEGMENTS {
+            let above = joined(&level);
+            levels.push(level);
+            level = above;
+        }
+        levels.push(level);
+        Some(Strip { levels, segments })
+    }
+
+    /// Calls `act` with the first points of segments in a row, for all whose box is wanted, until it returns false.
+    pub fn find<E>(
+        &self,
+        is_wanted: &(impl Fn(&Envelope) -> bool + Unconditional),
+        act: &mut (impl FnMut(Range<usize>) -> Result<bool, E> + Unconditional),
+    ) -> Result<(), E> {
+        let top = self.levels.len() - 1;
+        self.visit(top, 0..self.levels[top].len(), is_wanted, act)?;
+        Ok(())
+    }
+
+    fn visit<E>(
+        &self,
+        level: usize,
+        boxes: Range<usize>,
+        is_wanted: &(impl Fn(&Envelope) -> bool + Unconditional),
+        act: &mut (impl FnMut(Range<usize>) -> Result<bool, E> + Unconditional),
+    ) -> Result<bool, E>
+        requires {
+            (list : _) → get_elem? self.now.levels level ≡ Some list → boxes.end ≤ length list
+        }
+        requires { level < length self.now.levels }
+    {
+        for at in boxes {
+            if !is_wanted(&self.levels[level][at]) {
+                continue;
+            }
+            let goes_on = if level == 0 {
+                act(below(at, self.segments))?
+            } else {
+                self.visit(level - 1, below(at, self.levels[level - 1].len()), is_wanted, act)?
+            };
+            if !goes_on {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// What one box stands for in the level below, which has this many.
+fn below(at: usize, count: usize) -> Range<usize>
+    ensures { result.end ≤ count }
+{
+    let first = at.saturating_mul(SEGMENTS);
+    first..first.saturating_add(SEGMENTS).min(count)
+}
+
+/// One box around each few in a row.
+fn joined(boxes: &[Envelope]) -> Vec<Envelope>
+    requires { 1 < length boxes.now }
+    ensures { length result < length boxes.now }
+{
+    let mut all = Vec::new();
+    let mut first = 0;
+    while first < boxes.len() {
+        let last = if boxes.len() - first < SEGMENTS { boxes.len() } else { first + SEGMENTS };
+        let mut envelope = boxes[first];
+        for at in first + 1..last {
+            envelope.include(boxes[at]);
+        }
+        all.push(envelope);
+        first = last;
+    }
+    all
+}

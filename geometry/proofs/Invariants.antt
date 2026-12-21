@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use length, ◌≡◌
+from Rattle.geometry.crate.given use
+    geom-impl-Builder-end_rings-given, geom-impl-Builder-extent-given, geom-impl-Geom-is_one_polygon_without_holes-given
+from RattleGenerated.Prelude use ⊤
+
+abbrev pub geom-impl-Geom-is_one_polygon_without_holes {𝓁} : geom-impl-Geom-is_one_polygon_without_holes-given {𝓁, _}
+geom-impl-Geom-is_one_polygon_without_holes = record {
+  loop-at = λ _. ⊤;
+  loop-at-measure = λ now. length now.self.elems - now.at;
+}
+
+abbrev pub geom-impl-Builder-extent {𝓁} : geom-impl-Builder-extent-given {𝓁, _}
+geom-impl-Builder-extent = record {
+  loop-member = λ _. ⊤;
+  loop-member-measure = λ now. length now.self.elems - now.member;
+}
+
+abbrev pub geom-impl-Builder-end_rings {𝓁} : geom-impl-Builder-end_rings-given {𝓁, _}
+geom-impl-Builder-end_rings = record {
+  loop-number = λ now.
+      (now.self.old.elems ≡ now.self-initial.old.elems) × (now.self.old.nesting ≡ now.self-initial.old.nesting)
+      × (length now.self.old.rings ≡ length now.self-initial.old.rings);
+}

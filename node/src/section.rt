@@ -1,0 +1,49 @@
+//! The parts of lines and rings that pass through one point.
+
+use geometry::key::{Key, compare_points, point_of};
+use robust::{NonFinite, is_crossing};
+use std::cmp::Ordering;
+
+/// A part of one line or ring at a node: the neighbors of the node on it.
+#[derive(Clone, Copy)]
+pub struct Section {
+    pub node: Key,
+    pub is_b: bool,
+    pub is_area: bool,
+    pub element: usize,
+    /// Zero for a line or a shell, and then one for each hole.
+    pub ring: usize,
+    pub before: Option<Key>,
+    pub after: Option<Key>,
+    /// The element that GEOS takes as one with a ring: its multipolygon, or else its polygon.
+    pub area: Option<usize>,
+    pub is_at_vertex: bool,
+}
+
+impl Section {
+    pub fn is_same_element(&self, other: &Section) -> bool {
+        self.is_b == other.is_b && self.element == other.element
+    }
+
+    /// The order in which GEOS adds the sections of a node, which can matter if directions are almost equal.
+    pub fn compare(&self, other: &Section) -> Ordering {
+        let ends = |one: Option<Key>, other: Option<Key>| match (one, other) {
+            (Some(one), Some(other)) => compare_points(one, other),
+            _ => one.is_some().cmp(&other.is_some()),
+        };
+        let name = |of: &Section| (of.is_b, of.is_area, of.element, of.ring);
+        name(self).cmp(&name(other)).then(ends(self.before, other.before)).then(ends(self.after, other.after))
+    }
+
+    /// Whether two rings cross here, and don't only touch.
+    #[inline]
+    pub fn crosses(&self, other: &Section) -> Result<bool, NonFinite> {
+        if !self.is_at_vertex && !other.is_at_vertex {
+            return Ok(true);
+        }
+        let (Some(a0), Some(a1), Some(b0), Some(b1)) = (self.before, self.after, other.before, other.after) else {
+            return Ok(false);
+        };
+        is_crossing(point_of(self.node), [point_of(a0), point_of(a1)], [point_of(b0), point_of(b1)])
+    }
+}

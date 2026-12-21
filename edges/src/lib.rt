@@ -1,0 +1,6 @@
+//! Finds where the edges of two geometries meet.
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod meet;
+pub mod stop;

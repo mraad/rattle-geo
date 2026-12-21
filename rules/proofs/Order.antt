@@ -1,0 +1,61 @@
+-- The same updates in any order give the same matrix.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, [], inl, inr, length, max, refl, ℕ, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.rules.specs use at, raise
+from native.List use
+    get_or, get_or-set-ne, get_or-set_same, length-set, set, set-set, set_comm, set_of_length-le
+from std.List use Permᴰ
+use std.List.Permᴰ as Moves
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub record Update : Type 0 where
+  pub cell : ℕ
+  pub dim : ℕ
+
+abbrev pub raise_all : List Update → List ℕ → List ℕ
+raise_all [] m = m
+raise_all (u ∷ us) m = raise_all us (raise u.cell u.dim m)
+
+pub max_swap : (x a b : ℕ) → max (max x a) b ≡ max (max x b) a
+max_swap x a b = omega
+
+pub raise_same : (i a b : ℕ) (m : List ℕ) → raise i a (raise i b m) ≡ raise i b (raise i a m)
+raise_same i a b m =
+    let cases : (i < length m) ⊎ (length m ≤ i) = omega in
+    elim cases [
+      inl inside ↦
+        rw (get_or-set_same m i (max (at m i) b) 0 inside, get_or-set_same m i (max (at m i) a) 0 inside,
+            set-set m i (max (at m i) b) (max (max (at m i) b) a),
+            set-set m i (max (at m i) a) (max (max (at m i) a) b))
+          (ap (set m i) (max_swap (at m i) b a))
+      | inr outside ↦
+        let one : raise i a m ≡ m = set_of_length-le m i (max (at m i) a) outside in
+        let other : raise i b m ≡ m = set_of_length-le m i (max (at m i) b) outside in
+        ap (raise i a) other ∙ one ∙ sym other ∙ sym (ap (raise i b) one)
+    ]
+
+pub raise_other : (i a j b : ℕ) (m : List ℕ) → i ≢ j → raise i a (raise j b m) ≡ raise j b (raise i a m)
+raise_other i a j b m apart =
+    rw (get_or-set-ne m j i (max (at m j) b) 0 (λ same. apart (sym same)),
+        get_or-set-ne m i j (max (at m i) a) 0 apart)
+      (set_comm m j i (max (at m j) b) (max (at m i) a) (λ same. apart (sym same)))
+
+pub raise_comm : (i a j b : ℕ) (m : List ℕ) → raise i a (raise j b m) ≡ raise j b (raise i a m)
+raise_comm i a j b m =
+    elim (same_or_not i j) [
+      inl same ↦
+        subst (λ k. raise i a (raise k b m) ≡ raise k b (raise i a m)) same (raise_same i a b m)
+      | inr apart ↦ raise_other i a j b m apart
+    ]
+
+pub any_order : {us vs : List Update} → Permᴰ us vs → (m : List ℕ) → raise_all us m ≡ raise_all vs m
+any_order Moves.nil m = refl
+any_order (Moves.cons {a = u} {l₂ = vs} same rest) m =
+    any_order rest (raise u.cell u.dim m) ∙ ap (λ (w : Update). raise_all vs (raise w.cell w.dim m)) same
+any_order (Moves.swap {a = u} {b = v} {l = us} same other) m =
+    ap (raise_all us) (raise_comm v.cell v.dim u.cell u.dim m)
+    ∙ ap (λ (w : Update). raise_all us (raise u.cell u.dim (raise w.cell w.dim m))) other
+    ∙ ap (λ (w : Update). raise_all us (raise w.cell w.dim (raise _ _ m))) same
+any_order (Moves.trans one two) m = any_order one m ∙ any_order two m

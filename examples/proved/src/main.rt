@@ -1,0 +1,39 @@
+//! Both together: a function on geometries that is proved to end, to never panic, and to keep its promise.
+#![targets("x86_64-linux")]
+
+use geometry::geom::Geom;
+use relate::engine::{Error, Predicate, Prepared};
+use shapes::{point, rectangle};
+
+/// How many of the sites an area covers.
+///
+/// The proof is about the count and the indexes. It takes the answers of `test` as they come: that they equal those of GEOS
+/// is tested, and not proved.
+#[total]
+fn covered(area: &Prepared<'_>, sites: &[Geom]) -> Result<usize, Error>
+    ensures { (count : _) → result ≡ Ok count → count ≤ length sites.now }
+{
+    let (mut count, mut i) = (0, 0);
+    while i < sites.len() {
+        if area.test(Predicate::Covers, &sites[i])? {
+            count += 1;
+        }
+        i += 1;
+    }
+    Ok(count)
+}
+
+#[unconfined]
+fn main() {
+    let Ok(area) = rectangle((0.0, 0.0), (4.0, 4.0)) else { panic!("this is a rectangle") };
+    let mut sites = Vec::new();
+    for (x, y) in [(1.0, 1.0), (4.0, 2.0), (5.0, 5.0), (3.5, 0.5)] {
+        let Ok(site) = point(x, y) else { panic!("this is a point") };
+        sites.push(site);
+    }
+    match covered(&Prepared::new(&area), &sites) {
+        // No test for `count <= sites.len()` is needed here, as the contract promises it.
+        Ok(count) => println!("{} covered, {} not", count, sites.len() - count),
+        Err(error) => println!("no answer: {:?}", error),
+    }
+}

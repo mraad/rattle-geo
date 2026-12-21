@@ -1,0 +1,7 @@
+//! Boxes in a tree, to find the ones near a place without a look at each, and the sort that GEOS builds its by.
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod sort;
+pub mod strip;
+pub mod tree;

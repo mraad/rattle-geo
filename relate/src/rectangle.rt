@@ -1,0 +1,105 @@
+//! The shortcut that GEOS takes for `intersects` with a rectangle. It isn't only for speed: GEOS also takes
+//! it for a spike whose vertices are all corners of its box, and then finds more than the engine does.
+
+use edges::stop::{Stop, item};
+use geometry::envelope::Envelope;
+use geometry::geom::{Geom, Kind};
+use locate::locator::Locator;
+use locate::reading::vertex;
+use robust::{Meeting, meeting};
+use rules::Place;
+
+pub fn is_rectangle(geom: &Geom) -> bool {
+    let elem = geom.elems[0];
+    if elem.kind != Kind::Polygon || elem.rings != 1 || geom.xs.len() != 5 {
+        return false;
+    }
+    for i in 0..5 {
+        if !elem.envelope.has_corner(geom.xs[i], geom.ys[i]) {
+            return false;
+        }
+        if i > 0 && (geom.xs[i] != geom.xs[i - 1]) == (geom.ys[i] != geom.ys[i - 1]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_one(kind: Kind) -> bool {
+    matches!(kind, Kind::Point | Kind::Line | Kind::LinearRing | Kind::Polygon)
+}
+
+/// `at_other` is the locator of the other geometry, if it is prepared.
+pub fn intersects(rectangle: &Geom, other: &Geom, at_other: Option<&Locator<'_>>) -> Result<bool, Stop> {
+    let shell = rectangle.elems[0].envelope;
+    let mut near = Vec::new();
+    for at in 0..other.elems.len() {
+        let elem = other.elems[at];
+        if !elem.is_empty && is_one(elem.kind) && shell.meets(&elem.envelope) {
+            near.push((at, elem));
+        }
+    }
+
+    // An element that meets the box, and stays within its range on one axis, has to touch the rectangle.
+    for (_, elem) in &near {
+        if shell.covers_an_axis_of(&elem.envelope) {
+            return Ok(true);
+        }
+    }
+    // This only asks for places in polygons, so a NaN needs no special sets of points.
+    let fresh;
+    let locator = match at_other {
+        Some(locator) => locator,
+        None => {
+            fresh = Locator::new(other, false);
+            &fresh
+        }
+    };
+    for &(at, elem) in &near {
+        if elem.kind != Kind::Polygon {
+            continue;
+        }
+        for corner in 0..4 {
+            let (x, y) = (item(&rectangle.xs, corner)?, item(&rectangle.ys, corner)?);
+            if locator.in_polygon(at, x, y)? != Place::Exterior {
+                return Ok(true);
+            }
+        }
+    }
+    for (_, elem) in &near {
+        if elem.kind == Kind::Point {
+            continue;
+        }
+        for number in 0..elem.rings {
+            if meets_line(rectangle, other, locator, elem.first_ring.saturating_add(number))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn meets_line(rectangle: &Geom, other: &Geom, locator: &Locator<'_>, line: usize) -> Result<bool, Stop> {
+    let first = item(&other.rings, line)?.first;
+    for i in 0..4 {
+        let (from, to) = (vertex(rectangle, i)?, vertex(rectangle, i + 1)?);
+        let mut is_met = false;
+        locator.segments_near(line, &Envelope::of_ends(from, to), &mut |segments| -> Result<bool, Stop> {
+            for segment in segments {
+                let start = first.saturating_add(segment);
+                match meeting(from, to, vertex(other, start)?, vertex(other, start.saturating_add(1))?)? {
+                    Meeting::Apart => {}
+                    _ => {
+                        is_met = true;
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+        if is_met {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

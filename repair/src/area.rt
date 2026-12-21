@@ -1,0 +1,545 @@
+//! The rounds of GEOS's `MakeValid` for areas, on the faces of the cut edges.
+//!
+//! In each round, GEOS's `BuildArea` builds polygons from the edges that are left: a `Polygonizer` drops dangles
+//! and cut edges, splits the rings where they pass a node twice, and puts each hole in the smallest shell that
+//! holds it. Then each polygon that fills a hole of an odd number of others is dropped. The places inside the
+//! polygons that stay flip, and the edges with such a place on exactly one side go. Here each round says which
+//! faces of the whole graph it covers, so that no overlay is needed between rounds.
+
+use crate::error::{Error, item, put};
+use crate::graph::{Faces, Graph, NONE, place_in_ring};
+use geometry::envelope::Envelope;
+use index::sort::sort;
+use index::tree::Tree;
+use robust::{Point, Real, is_ccw};
+use rules::Place;
+
+/// Runs of half-edges, one after the other.
+#[derive(Drop)]
+struct Cycles {
+    first: Vec<usize>,
+    items: Vec<usize>,
+}
+
+impl Cycles {
+    fn count(&self) -> usize {
+        self.first.len().saturating_sub(1)
+    }
+
+    fn get(&self, cycle: usize) -> Result<&[usize], Error> {
+        let (start, end) = (item(&self.first, cycle)?, item(&self.first, cycle.checked_add(1).ok_or(Error::Fault)?)?);
+        if start <= end && end <= self.items.len() { Ok(&self.items[start..end]) } else { Err(Error::Fault) }
+    }
+}
+
+/// Splits a closed walk where it passes a node twice, into cycles that pass each node once. `seen` is `NONE` for
+/// each node, before and after.
+fn split_minimal(graph: &Graph, walk: &[usize], seen: &mut [usize], to: &mut Cycles) -> Result<(), Error> {
+    let mut stack: Vec<usize> = Vec::new();
+    for &half in walk {
+        let node = graph.from(half)?;
+        let at = item(seen, node)?;
+        if at != NONE {
+            if at > stack.len() {
+                return Err(Error::Fault);
+            }
+            for &done in &stack[at..] {
+                put(seen, graph.from(done)?, NONE)?;
+            }
+            to.items.extend_from_slice(&stack[at..]);
+            to.first.push(to.items.len());
+            stack.truncate(at);
+        }
+        put(seen, node, stack.len())?;
+        stack.push(half);
+    }
+    for &done in &stack {
+        put(seen, graph.from(done)?, NONE)?;
+    }
+    if !stack.is_empty() {
+        to.items.extend_from_slice(&stack);
+        to.first.push(to.items.len());
+    }
+    Ok(())
+}
+
+/// The box of a ring, and its area as GEOS's `Envelope::getArea` gives it.
+fn box_of(xs: &[f64], ys: &[f64]) -> (Envelope, Real) {
+    let envelope = Envelope::of_points(xs, ys);
+    let (mut low_x, mut high_x, mut low_y, mut high_y) = (Real::new(0.0), Real::new(0.0), Real::new(0.0), Real::new(0.0));
+    for i in 0..xs.len().min(ys.len()) {
+        let (x, y) = (Real::new(xs[i]), Real::new(ys[i]));
+        if i == 0 || x < low_x {
+            low_x = x;
+        }
+        if i == 0 || x > high_x {
+            high_x = x;
+        }
+        if i == 0 || y < low_y {
+            low_y = y;
+        }
+        if i == 0 || y > high_y {
+            high_y = y;
+        }
+    }
+    (envelope, (high_x - low_x) * (high_y - low_y))
+}
+
+/// A ring of a polygonizer, with what is needed of it.
+#[derive(Clone, Copy)]
+struct Ring {
+    cycle: usize,
+    envelope: Envelope,
+    area: Real,
+}
+
+/// Whether two cycles pass the same nodes in the same or the other direction, as GEOS's `ringsEqualAnyDirection`.
+fn same_ring(graph: &Graph, a: &[usize], b: &[usize]) -> Result<bool, Error> {
+    let n = a.len();
+    if n != b.len() || n == 0 {
+        return Ok(n == b.len());
+    }
+    let start = graph.from(a[0])?;
+    let mut offset = NONE;
+    for j in 0..n {
+        if graph.from(b[j])? == start {
+            offset = j;
+            break;
+        }
+    }
+    if offset == NONE {
+        return Ok(false);
+    }
+    let mut is_same = true;
+    for i in 1..n {
+        if graph.from(a[i])? != graph.from(item(b, (i + offset) % n)?)? {
+            is_same = false;
+            break;
+        }
+    }
+    if is_same {
+        return Ok(true);
+    }
+    for i in 1..n {
+        let j = if i <= offset { offset - i } else { n - (i - offset) };
+        if graph.from(a[i])? != graph.from(item(b, j)?)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The base faces that the area of one round covers, from the edges that are still `alive`. None if the round
+/// builds nothing.
+pub fn build_area(graph: &Graph, alive: &[bool], base: &Faces) -> Result<Vec<bool>, Error> {
+    let (nodes, edges) = (graph.nodes.len(), graph.edges());
+    let mut covered = vec![false; base.count()];
+    let mut keep = alive.to_vec();
+    if keep.len() != edges {
+        return Err(Error::Fault);
+    }
+    // Dangles go, one after the other.
+    let mut degree = vec![0usize; nodes];
+    for edge in 0..edges {
+        if keep[edge] {
+            let (a, b) = item(&graph.ends, edge)?;
+            for end in [a, b] {
+                let count = item(&degree, end)?.saturating_add(1);
+                put(&mut degree, end, count)?;
+            }
+        }
+    }
+    let mut stack = Vec::new();
+    for node in 0..nodes {
+        if item(&degree, node)? == 1 {
+            stack.push(node);
+        }
+    }
+    for _ in 0..nodes.saturating_add(edges).saturating_add(1) {
+        let Some(node) = stack.pop() else { break };
+        if item(&degree, node)? != 1 {
+            continue;
+        }
+        for &half in graph.out(node)? {
+            if !item(&keep, half / 2)? {
+                continue;
+            }
+            put(&mut keep, half / 2, false)?;
+            let (a, b) = item(&graph.ends, half / 2)?;
+            for end in [a, b] {
+                let left = item(&degree, end)?.saturating_sub(1);
+                put(&mut degree, end, left)?;
+                if left == 1 {
+                    stack.push(end);
+                }
+            }
+            break;
+        }
+    }
+    if !stack.is_empty() {
+        return Err(Error::Fault);
+    }
+    // Cut edges have the same walk on both sides.
+    let walks = graph.walks(&keep)?;
+    for edge in 0..edges {
+        let half = edge.checked_mul(2).ok_or(Error::Fault)?;
+        if item(&keep, edge)? && item(&walks.label, half)? == item(&walks.label, half.checked_add(1).ok_or(Error::Fault)?)? {
+            put(&mut keep, edge, false)?;
+        }
+    }
+    let walks = graph.walks(&keep)?;
+    let mut cycles = Cycles { first: vec![0], items: Vec::new() };
+    let mut seen = vec![NONE; nodes];
+    for walk in 0..walks.count() {
+        let (start, end) = walks.range(walk)?;
+        split_minimal(graph, &walks.items[start..end], &mut seen, &mut cycles)?;
+    }
+    // A face is on the left of a cycle, so one that turns counterclockwise is a shell. GEOS walks the other way.
+    let (mut shells, mut holes) = (Vec::new(), Vec::new());
+    let mut rings = Vec::new();
+    let mut ring_of = vec![NONE; cycles.count()];
+    for cycle in 0..cycles.count() {
+        let halves = cycles.get(cycle)?;
+        if halves.len() < 3 {
+            continue;
+        }
+        let (xs, ys) = graph.ring(halves)?;
+        let (envelope, area) = box_of(&xs, &ys);
+        let ring = Ring { cycle, envelope, area };
+        if is_ccw(&xs, &ys)? {
+            shells.push(ring);
+        } else {
+            holes.push(ring);
+        }
+        put(&mut ring_of, cycle, rings.len())?;
+        rings.push((xs, ys));
+    }
+    // Each hole goes to the smallest shell that holds it, as GEOS's `EdgeRing::findEdgeRingContaining`.
+    let tree = Tree::new(&shells, |shell| shell.envelope);
+    let mut shell_of_hole = vec![NONE; holes.len()];
+    for k in 0..holes.len() {
+        let hole = holes[k];
+        let Some((hole_xs, hole_ys)) = rings.get(item(&ring_of, hole.cycle)?) else { return Err(Error::Fault) };
+        let mut best = NONE;
+        tree.near(&hole.envelope, &mut |s| {
+            let shell = item(&shells, s)?;
+            if !shell.envelope.covers(&hole.envelope) || shell.envelope.equals(&hole.envelope) {
+                return Ok(true);
+            }
+            let Some((xs, ys)) = rings.get(item(&ring_of, shell.cycle)?) else { return Err(Error::Fault) };
+            let mut is_inside = false;
+            for i in 0..hole_xs.len().min(hole_ys.len()) {
+                match place_in_ring(Point::new(hole_xs[i], hole_ys[i]), xs, ys)? {
+                    Place::Interior => {
+                        is_inside = true;
+                        break;
+                    }
+                    Place::Exterior => break,
+                    Place::Boundary => {}
+                }
+            }
+            if is_inside && (best == NONE || item(&shells, best)?.envelope.covers(&shell.envelope)) {
+                best = s;
+            }
+            Ok(true)
+        })?;
+        put(&mut shell_of_hole, k, best)?;
+    }
+    // Polygons by falling area of their box, as GEOS's `std::sort` in `BuildArea`. A polygon whose shell is a hole
+    // of one before it has that one as its parent.
+    let mut order: Vec<usize> = (0..shells.len()).collect();
+    sort(&mut order, &mut |a: &usize, b: &usize| match (shells.get(*a), shells.get(*b)) {
+        (Some(a), Some(b)) => a.area > b.area,
+        _ => false,
+    });
+    let mut holes_of: Vec<Vec<usize>> = Vec::new();
+    for _ in 0..shells.len() {
+        holes_of.push(Vec::new());
+    }
+    for k in 0..holes.len() {
+        let shell = item(&shell_of_hole, k)?;
+        if shell != NONE {
+            let Some(list) = holes_of.get_mut(shell) else { return Err(Error::Fault) };
+            list.push(k);
+        }
+    }
+    let mut parent = vec![NONE; shells.len()];
+    for i in 0..order.len() {
+        let face = order[i];
+        let Some(list) = holes_of.get(face) else { return Err(Error::Fault) };
+        for &hole in list {
+            let hole_cycle = cycles.get(item(&holes, hole)?.cycle)?;
+            for j in i + 1..order.len() {
+                let other = order[j];
+                if item(&parent, other)? != NONE {
+                    continue;
+                }
+                if same_ring(graph, cycles.get(item(&shells, other)?.cycle)?, hole_cycle)? {
+                    put(&mut parent, other, face)?;
+                    break;
+                }
+            }
+        }
+    }
+    // The faces of polygons with an even number of ancestors.
+    let mut is_wall = vec![false; edges];
+    let mut stack = Vec::new();
+    for face in 0..shells.len() {
+        let mut ancestors = 0usize;
+        let mut at = face;
+        for _ in 0..shells.len() {
+            at = item(&parent, at)?;
+            if at == NONE {
+                break;
+            }
+            ancestors = ancestors.saturating_add(1);
+        }
+        if at != NONE {
+            return Err(Error::Fault);
+        }
+        if ancestors % 2 == 1 {
+            continue;
+        }
+        let shell = cycles.get(item(&shells, face)?.cycle)?;
+        let Some(list) = holes_of.get(face) else { return Err(Error::Fault) };
+        let mut walls = Vec::new();
+        for &half in shell {
+            walls.push(half / 2);
+        }
+        for &hole in list {
+            for &half in cycles.get(item(&holes, hole)?.cycle)? {
+                walls.push(half / 2);
+            }
+        }
+        for &edge in &walls {
+            put(&mut is_wall, edge, true)?;
+        }
+        for &half in shell {
+            let start = item(&base.label, half)?;
+            if start != NONE && !item(&covered, start)? {
+                put(&mut covered, start, true)?;
+                stack.push(start);
+            }
+        }
+        for _ in 0..base.count().saturating_add(1) {
+            let Some(at) = stack.pop() else { break };
+            let (from, to) = base.range(at)?;
+            for &half in &base.items[from..to] {
+                if item(&is_wall, half / 2)? {
+                    continue;
+                }
+                let other = item(&base.label, half ^ 1)?;
+                if other != NONE && !item(&covered, other)? {
+                    put(&mut covered, other, true)?;
+                    stack.push(other);
+                }
+            }
+        }
+        if !stack.is_empty() {
+            return Err(Error::Fault);
+        }
+        for &edge in &walls {
+            put(&mut is_wall, edge, false)?;
+        }
+    }
+    Ok(covered)
+}
+
+/// Whether a face is in a set; the outside never is.
+fn is_in(set: &[bool], face: usize) -> Result<bool, Error> {
+    if face == NONE { Ok(false) } else { item(set, face) }
+}
+
+/// The rounds: the base faces in the area, and the edges that are left.
+pub fn rounds(graph: &Graph, base: &Faces) -> Result<(Vec<bool>, Vec<bool>), Error> {
+    let edges = graph.edges();
+    let mut area = vec![false; base.count()];
+    let mut alive = vec![true; edges];
+    let mut is_done = false;
+    // Each round that builds something takes away at least the edges of its shells.
+    for _ in 0..edges.saturating_add(1) {
+        if !alive.contains(&true) {
+            is_done = true;
+            break;
+        }
+        let covered = build_area(graph, &alive, base)?;
+        if !covered.contains(&true) {
+            is_done = true;
+            break;
+        }
+        for face in 0..area.len() {
+            let flipped = item(&area, face)? != item(&covered, face)?;
+            put(&mut area, face, flipped)?;
+        }
+        for edge in 0..edges {
+            let half = edge.checked_mul(2).ok_or(Error::Fault)?;
+            let left = is_in(&covered, item(&base.label, half)?)?;
+            let right = is_in(&covered, item(&base.label, half.checked_add(1).ok_or(Error::Fault)?)?)?;
+            if left != right {
+                put(&mut alive, edge, false)?;
+            }
+        }
+    }
+    if !is_done {
+        return Err(Error::Fault);
+    }
+    Ok((area, alive))
+}
+
+/// A polygon: its shell, and its holes, each a closed ring of points.
+#[derive(Drop)]
+pub struct Polygon {
+    pub shell: Vec<Point>,
+    pub holes: Vec<Vec<Point>>,
+}
+
+fn points_of(graph: &Graph, halves: &[usize]) -> Result<Vec<Point>, Error> {
+    let mut points = Vec::new();
+    for &half in halves {
+        points.push(graph.point(graph.from(half)?)?);
+    }
+    if let Some(&first) = points.first() {
+        points.push(first);
+    }
+    Ok(points)
+}
+
+/// The polygons of the base faces in the area. Each part of the area that is joined across edges is one polygon,
+/// whose rings are split where they touch themselves.
+pub fn polygons(graph: &Graph, base: &Faces, area: &[bool]) -> Result<Vec<Polygon>, Error> {
+    let halves = base.label.len();
+    let mut is_bound = vec![false; halves];
+    for half in 0..halves {
+        let (left, right) = (item(&base.label, half)?, item(&base.label, half ^ 1)?);
+        put(&mut is_bound, half, is_in(area, left)? && !is_in(area, right)?)?;
+    }
+    let mut cycles = Cycles { first: vec![0], items: Vec::new() };
+    let mut is_seen = vec![false; halves];
+    let mut seen = vec![NONE; graph.nodes.len()];
+    for half in 0..halves {
+        if !item(&is_bound, half)? || item(&is_seen, half)? {
+            continue;
+        }
+        let mut walk = Vec::new();
+        let mut at = half;
+        for _ in 0..halves {
+            if item(&is_seen, at)? {
+                break;
+            }
+            put(&mut is_seen, at, true)?;
+            walk.push(at);
+            at = graph.next_half(at, &is_bound)?;
+        }
+        if at != half {
+            return Err(Error::Fault);
+        }
+        split_minimal(graph, &walk, &mut seen, &mut cycles)?;
+    }
+    // The parts of the area.
+    let mut part = vec![NONE; area.len()];
+    let mut stack = Vec::new();
+    for face in 0..area.len() {
+        if !item(area, face)? || item(&part, face)? != NONE {
+            continue;
+        }
+        put(&mut part, face, face)?;
+        stack.push(face);
+        for _ in 0..area.len() {
+            let Some(at) = stack.pop() else { break };
+            let (from, to) = base.range(at)?;
+            for &half in &base.items[from..to] {
+                let other = item(&base.label, half ^ 1)?;
+                if is_in(area, other)? && item(&part, other)? == NONE {
+                    put(&mut part, other, face)?;
+                    stack.push(other);
+                }
+            }
+        }
+        if !stack.is_empty() {
+            return Err(Error::Fault);
+        }
+    }
+    let mut polygon_of = vec![NONE; area.len()];
+    let mut polygons: Vec<Polygon> = Vec::new();
+    let mut holes: Vec<(usize, Vec<Point>)> = Vec::new();
+    for cycle in 0..cycles.count() {
+        let halves = cycles.get(cycle)?;
+        let Some(&first) = halves.first() else { return Err(Error::Fault) };
+        let key = item(&part, item(&base.label, first)?)?;
+        let ring = points_of(graph, halves)?;
+        let (xs, ys) = graph.ring(halves)?;
+        if is_ccw(&xs, &ys)? {
+            if item(&polygon_of, key)? != NONE {
+                return Err(Error::Fault);
+            }
+            put(&mut polygon_of, key, polygons.len())?;
+            polygons.push(Polygon { shell: ring, holes: Vec::new() });
+        } else {
+            holes.push((key, ring));
+        }
+    }
+    for (key, ring) in holes {
+        let Some(polygon) = polygons.get_mut(item(&polygon_of, key)?) else { return Err(Error::Fault) };
+        polygon.holes.push(ring);
+    }
+    Ok(polygons)
+}
+
+/// The edges that are left, merged into lines at each node that two of them meet, as GEOS's `LineBuilder`.
+pub fn lines(graph: &Graph, alive: &[bool]) -> Result<Vec<Vec<Point>>, Error> {
+    let edges = graph.edges();
+    let mut degree = vec![0usize; graph.nodes.len()];
+    for edge in 0..edges {
+        if item(alive, edge)? {
+            let (a, b) = item(&graph.ends, edge)?;
+            for end in [a, b] {
+                let count = item(&degree, end)?.saturating_add(1);
+                put(&mut degree, end, count)?;
+            }
+        }
+    }
+    let mut is_seen = vec![false; edges];
+    let mut lines = Vec::new();
+    // Lines from each node where they don't just pass, and then the rings that are left.
+    for pass in 0..2 {
+        for edge in 0..edges {
+            if !item(alive, edge)? || item(&is_seen, edge)? {
+                continue;
+            }
+            let (a, b) = item(&graph.ends, edge)?;
+            let half = edge.checked_mul(2).ok_or(Error::Fault)?;
+            let start = if item(&degree, a)? != 2 {
+                half
+            } else if item(&degree, b)? != 2 {
+                half.checked_add(1).ok_or(Error::Fault)?
+            } else if pass == 1 {
+                half
+            } else {
+                continue;
+            };
+            let mut points = vec![graph.point(graph.from(start)?)?];
+            let mut at = start;
+            for _ in 0..edges {
+                put(&mut is_seen, at / 2, true)?;
+                let node = graph.to(at)?;
+                points.push(graph.point(node)?);
+                if item(&degree, node)? != 2 {
+                    break;
+                }
+                let mut next = NONE;
+                for &other in graph.out(node)? {
+                    if item(alive, other / 2)? && !item(&is_seen, other / 2)? {
+                        next = other;
+                        break;
+                    }
+                }
+                if next == NONE {
+                    break;
+                }
+                at = next;
+            }
+            lines.push(points);
+        }
+    }
+    Ok(lines)
+}

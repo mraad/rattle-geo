@@ -1,0 +1,265 @@
+//! The intersection matrix, and what each predicate reads from it.
+//!
+//! Four things are proved besides safety, in `proofs/`: the order of the updates doesn't change a matrix, an
+//! early answer is also the last one, a pattern matches just as `specs/Lib.antt` says, and `odd_ones` keeps
+//! the values that occur an odd number of times. So the engine may find its facts in any order, and may stop
+//! early. It stops where GEOS does, since what comes later could be an error.
+#![targets("x86_64-linux")]
+#![total]
+
+/// A dimension, with `NONE` for an empty set. These are one more than those of a matrix's text.
+pub type Dim = u8;
+pub const NONE: Dim = 0;
+pub const P: Dim = 1;
+pub const L: Dim = 2;
+pub const A: Dim = 3;
+
+/// The cells `II IB IE BI BB BE EI EB EE`: the first letter is for A, the second for B.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Matrix {
+    cells: [Dim; 9],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Interior,
+    Boundary,
+    Exterior,
+}
+
+impl Matrix {
+    /// Only the exteriors meet.
+    pub fn new() -> Matrix {
+        Matrix { cells: [0, 0, 0, 0, 0, 0, 0, 0, 3] }
+    }
+
+    /// Records that `a` and `b` meet in a set of at least this dimension.
+    pub fn raise(&mut self, a: Place, b: Place, dim: Dim)
+        ensures { self.new.cells ≡ specs.raise (specs.cell a b) dim self.old.cells }
+    {
+        let cell = index(a, b);
+        if self.cells[cell] < dim {
+            self.cells[cell] = dim;
+        }
+    }
+
+    pub fn get(&self, a: Place, b: Place) -> Dim
+        ensures { result ≡ specs.at self.now.cells (specs.cell a b) }
+    {
+        self.cells[index(a, b)]
+    }
+
+    pub fn cells(&self) -> [Dim; 9]
+        ensures { result ≡ self.now.cells }
+    {
+        self.cells
+    }
+}
+
+fn index(a: Place, b: Place) -> usize
+    ensures value { result ≡ specs.cell a b }
+    ensures bound { result < 9 }
+{
+    let row = match a {
+        Place::Interior => 0,
+        Place::Boundary => 3,
+        Place::Exterior => 6,
+    };
+    match b {
+        Place::Interior => row,
+        Place::Boundary => row + 1,
+        Place::Exterior => row + 2,
+    }
+}
+
+// ---- Patterns
+
+/// Nine symbols of `TtFf012*`. The lowercase ones are allowed, but match nothing, as in GEOS.
+#[derive(Clone, Copy)]
+pub struct Pattern {
+    symbols: [u8; 9],
+}
+
+impl Pattern {
+    pub fn new(symbols: [u8; 9]) -> Pattern
+        ensures { result.symbols ≡ symbols }
+    {
+        Pattern { symbols }
+    }
+
+    pub fn matches(&self, m: &Matrix) -> bool
+        ensures { result ≡ specs.all_match self.now.symbols m.now.cells }
+    {
+        let (symbols, cells) = (self.symbols, m.cells);
+        let mut i = 0;
+        while i < 9 {
+            if !symbol_matches(symbols[i], cells[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Whether a cell is already more than its symbol allows. As in GEOS, this stops at a `T` that has no
+    /// set yet, though a later cell could settle it.
+    pub fn is_exceeded(&self, m: &Matrix) -> bool
+        ensures { result ≡ specs.any_exceeds self.now.symbols m.now.cells }
+    {
+        let (symbols, cells) = (self.symbols, m.cells);
+        let mut i = 0;
+        while i < 9 {
+            if cells[i] > limit(symbols[i]) {
+                return true;
+            }
+            if is_open(symbols[i], cells[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether only geometries that meet can match.
+    pub fn needs_meeting(&self) -> bool {
+        let s = self.symbols;
+        names_a_set(s[0]) || names_a_set(s[1]) || names_a_set(s[3]) || names_a_set(s[4])
+    }
+}
+
+fn names_a_set(symbol: u8) -> bool {
+    matches!(symbol, b'T' | b't' | b'0' | b'1' | b'2')
+}
+
+pub fn is_symbol(symbol: u8) -> bool {
+    names_a_set(symbol) || matches!(symbol, b'F' | b'f' | b'*')
+}
+
+fn symbol_matches(symbol: u8, dim: Dim) -> bool
+    ensures { result ≡ specs.symbol_matches symbol dim }
+{
+    match symbol {
+        b'*' => true,
+        b'T' => dim > 0,
+        b'F' => dim == 0,
+        b'0' => dim == 1,
+        b'1' => dim == 2,
+        b'2' => dim == 3,
+        _ => false,
+    }
+}
+
+fn is_open(symbol: u8, dim: Dim) -> bool
+    ensures { result ≡ specs.is_open symbol dim }
+{
+    (symbol == b'T' || symbol == b't') && dim == 0
+}
+
+/// The highest dimension that a symbol allows.
+fn limit(symbol: u8) -> Dim
+    ensures { result ≡ specs.limit symbol }
+{
+    match symbol {
+        b'F' | b'f' => 0,
+        b'0' => 1,
+        b'1' => 2,
+        b'2' => 3,
+        _ => 255,
+    }
+}
+
+// ---- Predicates
+
+#[derive(Clone, Copy)]
+pub enum Rule {
+    Intersects,
+    Disjoint,
+    Equals,
+    Touches,
+    Crosses,
+    Within,
+    Contains,
+    Overlaps,
+    Covers,
+    CoveredBy,
+    Pattern(Pattern),
+}
+
+/// Whether a predicate holds for a whole matrix of geometries with the dimensions `a` and `b`.
+pub fn value(rule: Rule, m: &Matrix, a: Dim, b: Dim) -> bool
+    ensures { result ≡ specs.value rule m.now.cells a b }
+{
+    let [ii, ib, ie, bi, bb, be, ei, eb, _] = m.cells;
+    let meets = ii > 0 || ib > 0 || bi > 0 || bb > 0;
+    let a_inside = ie == 0 && be == 0;
+    let b_inside = ei == 0 && eb == 0;
+    match rule {
+        Rule::Intersects => meets,
+        Rule::Disjoint => !meets,
+        Rule::Equals => a == b && ii > 0 && a_inside && b_inside,
+        Rule::Touches => a > 0 && b > 0 && (a > 1 || b > 1) && ii == 0 && meets,
+        Rule::Crosses => {
+            (a > 0 && a < b && ii > 0 && ie > 0)
+                || (b > 0 && b < a && ii > 0 && ei > 0)
+                || (a == 2 && b == 2 && ii == 1)
+        }
+        Rule::Within => ii > 0 && a_inside,
+        Rule::Contains => ii > 0 && b_inside,
+        Rule::Overlaps => a > 0 && a == b && ie > 0 && ei > 0 && (if a == 2 { ii > 1 } else { ii > 0 }),
+        Rule::Covers => meets && b_inside,
+        Rule::CoveredBy => meets && a_inside,
+        Rule::Pattern(pattern) => pattern.matches(m),
+    }
+}
+
+/// The predicate's value, if no further update can change it.
+pub fn early(rule: Rule, m: &Matrix, a: Dim, b: Dim) -> Option<bool>
+    ensures { result ≡ specs.early rule m.now.cells a b }
+{
+    let [ii, ib, ie, bi, bb, be, ei, eb, _] = m.cells;
+    let meets = ii > 0 || ib > 0 || bi > 0 || bb > 0;
+    let a_outside = ie > 0 || be > 0;
+    let b_outside = ei > 0 || eb > 0;
+    let (known, answer) = match rule {
+        Rule::Intersects => (meets, true),
+        Rule::Disjoint => (meets, false),
+        Rule::Equals => (a_outside || b_outside, false),
+        Rule::Touches => (ii > 0, false),
+        Rule::Crosses => {
+            if a == 2 && b == 2 {
+                (ii > 1, false)
+            } else {
+                let crosses = (a > 0 && a < b && ii > 0 && ie > 0) || (b > 0 && b < a && ii > 0 && ei > 0);
+                (crosses, true)
+            }
+        }
+        Rule::Within | Rule::CoveredBy => (a_outside, false),
+        Rule::Contains | Rule::Covers => (b_outside, false),
+        Rule::Overlaps => {
+            let overlaps = a > 0 && a == b && ie > 0 && ei > 0 && (if a == 2 { ii > 1 } else { ii > 0 });
+            (overlaps, true)
+        }
+        Rule::Pattern(pattern) => (pattern.is_exceeded(m), false),
+    };
+    if known { Some(answer) } else { None }
+}
+
+// ---- The boundary of lines
+
+/// The values that occur an odd number of times, in order. With the ends of all lines, sorted, these are
+/// the boundary: the mod-2 rule.
+pub fn odd_ones(sorted: &[u128]) -> Vec<u128>
+    ensures parity { (k : ℕ) → specs.is_odd k result ≡ specs.is_odd k sorted.now }
+    ensures once { specs.is_sorted sorted.now → specs.is_strict result }
+{
+    let mut odd = Vec::new();
+    for i in 0..sorted.len() {
+        let next = sorted[i];
+        if odd.last() == Some(&next) {
+            odd.pop();
+        } else {
+            odd.push(next);
+        }
+    }
+    odd
+}

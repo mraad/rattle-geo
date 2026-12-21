@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from RattleGenerated.Prelude use length
+from Rattle.proved.crate.given use covered-given
+
+abbrev pub covered {𝓁} : covered-given {𝓁, _}
+covered = record {
+  -- The count never gets ahead of the place in the list.
+  loop-i = λ now. (now.count ≤ now.i) × (now.i ≤ length now.sites.now);
+  loop-i-measure = λ now. length now.sites - now.i;
+}

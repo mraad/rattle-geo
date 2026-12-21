@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "shapes",
+    visibility = ["//examples:__subpackages__"],
+    deps = [
+        "//geometry",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "shapes_test",
+    size = "small",
+    crate = ":shapes",
+)

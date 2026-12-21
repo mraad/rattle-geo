@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rattle-geo</title>
+<style>
+:root { color-scheme: light dark; --fg:#1d2329; --bg:#fff; --soft:#f3f5f7; --line:#c5ccd3; --accent:#0b5cad; --fill:#e3eefa; --warn:#a33b00; }
+@media (prefers-color-scheme: dark) { :root { --fg:#e4e8ec; --bg:#14181c; --soft:#1f252b; --line:#46505a; --accent:#7db8f5; --fill:#1d3550; --warn:#ffab7a; } }
+body { max-width:900px; margin:0 auto; padding:1.5rem 1rem 4rem; font:16px/1.6 system-ui, sans-serif; color:var(--fg); background:var(--bg); }
+h1, h2, h3 { line-height:1.25; } h2 { margin-top:2.5rem; border-bottom:1px solid var(--line); padding-bottom:.3rem; }
+a { color:var(--accent); }
+code, pre { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:.9em; } code { overflow-wrap:break-word; }
+pre { background:var(--soft); border:1px solid var(--line); padding:.8rem 1rem; overflow-x:auto; line-height:1.45; } pre code { font-size:1em; overflow-wrap:normal; }
+.scroll { overflow-x:auto; } table { border-collapse:collapse; width:100%; margin:1rem 0; } th, td { border:1px solid var(--line); padding:.4rem .6rem; text-align:left; vertical-align:top; } th { background:var(--soft); }
+td.n { text-align:right; font-variant-numeric:tabular-nums; }
+.warning, .caution { border-left:4px solid var(--warn); background:var(--soft); padding:.6rem .9rem; }
+figure { margin:1.5rem 0; } figcaption { font-size:.9em; }
+svg text { fill:var(--fg); font-family:system-ui, sans-serif; } svg .t { font-size:15px; font-weight:600; text-anchor:middle; } svg .s { font-size:12px; text-anchor:middle; } svg .l { font-size:14px; }
+svg .b { fill:var(--soft); stroke:var(--line); } svg .c { fill:var(--fill); stroke:var(--accent); } svg .a { stroke:var(--fg); fill:none; stroke-width:1.5; } svg .ah, svg .p { fill:var(--fg); }
+</style>
+</head>
+<body>
+<main>
+<h1>rattle-geo</h1>
+<p>Last updated: 2026-12-21</p>
+<nav aria-label="Contents"><h2>Contents</h2><ol>
+<li><a href="#overview">Overview</a></li>
+<li><a href="#architecture">Architecture</a></li>
+<li><a href="#requirements">Requirements</a></li>
+<li><a href="#installation">Installation</a></li>
+<li><a href="#configuration">Configuration</a></li>
+<li><a href="#usage">Usage</a></li>
+<li><a href="#testing">Tests and the gate</a></li>
+<li><a href="#performance">Measured performance</a></li>
+<li><a href="#troubleshooting">Troubleshooting</a></li>
+<li><a href="#chat">Use from a chat (MCP)</a></li>
+<li><a href="#limits">Limits</a></li>
+<li><a href="#next">Next steps</a></li>
+<li><a href="#reference">Reference</a></li>
+</ol></nav>
+<section id="overview"><h2>Overview</h2>
+<p>rattle-geo answers this question: how do two geometries relate in the plane? It also repairs invalid geometries. A <strong>geometry</strong> is a point, a line, a polygon or a collection of these.</p>
+<p>The library has the ten OGC predicates. A <strong>predicate</strong> is a question with the answer true or false. The library also gives the intersection matrix and compares it with a pattern.</p>
+<p>A geometry is <strong>valid</strong> if it obeys the OGC rules. For example, the border of a valid polygon does not cross itself. To <strong>repair</strong> is to make a valid geometry from an invalid geometry.</p>
+<p>The answers are those of <a href="https://libgeos.org">GEOS</a> 3.15.1. GEOS is a C++ library for geometries. Tests compare the two libraries. The library does not link GEOS. For some geometries, <code>repair</code> returns an error and not the result of GEOS. See <a href="#repair-errors">Errors of the repair</a>.</p>
+<p>The code is in <a href="https://github.com/anthropics/rattle">Rattle</a>. Rattle is a language similar to Rust, with proofs that a machine checks.</p>
+<h3 id="proofs">What the proofs show</h3>
+<ul>
+<li>The library has no undefined behavior.</li>
+<li>The library never panics. A <strong>panic</strong> is a stop of the program because of a fault.</li>
+<li>Each call ends. The <code>batch</code> crate is the exception, because Rattle has no such proof for its threads.</li>
+<li>The order of the updates does not change the matrix.</li>
+</ul>
+<p>The proofs do not show that the answers are equal to those of GEOS. The parity tests examine that. A <strong>parity test</strong> compares the answers of the two libraries.</p>
+</section>
+<section id="architecture"><h2>Architecture</h2>
+<h3 id="flow">Data flow</h3>
+<p>The library has two types of call. A predicate or matrix call answers a question. Figure 1 shows it. A repair call makes a new <code>Geom</code>.</p>
+<p>Your program gives coordinates to a <code>Builder</code>. The <code>Builder</code> makes a <code>Geom</code>, which is the geometry in memory. Each step can settle the answer, and then the later steps do not run.</p>
+<figure><svg viewBox="0 0 600 330" width="600" style="max-width:100%;height:auto" role="img" aria-labelledby="f1t"><title id="f1t">Data flow from coordinates to an answer</title><defs><marker id="h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="ah" d="M0 0 L10 5 L0 10 z"/></marker></defs><rect class="b" x="20" y="20" width="160" height="52" rx="6"/><text x="100.0" y="43.0" class="t">Coordinates</text><text x="100.0" y="60.0" class="s">your program</text><rect class="b" x="220" y="20" width="160" height="52" rx="6"/><text x="300.0" y="43.0" class="t">Builder</text><text x="300.0" y="60.0" class="s">checks the rings</text><rect class="b" x="420" y="20" width="160" height="52" rx="6"/><text x="500.0" y="43.0" class="t">Geom</text><text x="500.0" y="60.0" class="s">flat, read-only arrays</text><path class="a" d="M180 46 L218 46" marker-end="url(#h)"/><path class="a" d="M380 46 L418 46" marker-end="url(#h)"/><rect class="b" x="420" y="130" width="160" height="52" rx="6"/><text x="500.0" y="153.0" class="t">Quick checks</text><text x="500.0" y="170.0" class="s">boxes and dimensions</text><path class="a" d="M500 72 L500 128" marker-end="url(#h)"/><rect class="b" x="220" y="130" width="160" height="52" rx="6"/><text x="300.0" y="153.0" class="t">Point location</text><text x="300.0" y="170.0" class="s">points, ends, rings</text><path class="a" d="M420 156 L382 156" marker-end="url(#h)"/><rect class="b" x="20" y="130" width="160" height="52" rx="6"/><text x="100.0" y="153.0" class="t">Edges and nodes</text><text x="100.0" y="170.0" class="s">where edges meet</text><path class="a" d="M220 156 L182 156" marker-end="url(#h)"/><rect class="c" x="170" y="250" width="260" height="56" rx="6"/><text x="300.0" y="275.0" class="t">Answer</text><text x="300.0" y="292.0" class="s">true, false, matrix or error</text><path class="a" d="M500 182 L432 262" marker-end="url(#h)"/><path class="a" d="M300 182 L300 248" marker-end="url(#h)"/><path class="a" d="M100 182 L200 248" marker-end="url(#h)"/></svg><figcaption>Figure 1. Data flow of one call. <code>intersects</code> with a rectangle uses a shorter path, as in GEOS.</figcaption></figure>
+<h3 id="flow-repair">Data flow of a repair</h3>
+<p>The two calls are separate. A predicate does not call <code>repair</code>. Your program does these steps:</p>
+<ol>
+<li>Give the <code>Geom</code> to <code>is_valid</code>.</li>
+<li>If the answer is false, give the <code>Geom</code> to <code>repair</code>.</li>
+<li>Give the new <code>Geom</code> to the predicate.</li>
+</ol>
+<p><code>repair</code> does not change the input. <a href="#repair">Repair a geometry</a> has the code.</p>
+<h3 id="crates">Components</h3>
+<p>A <strong>crate</strong> is one unit of code that Rattle builds and proves. Each crate is a folder in the repository.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Crate</th><th scope="col">Function</th><th scope="col">Uses</th></tr></thead>
+<tbody>
+<tr><td><code>rules</code></td><td>Matrix, predicates and patterns</td><td>—</td></tr>
+<tr><td><code>robust</code></td><td>Orientation and segment intersection</td><td><code>rules</code></td></tr>
+<tr><td><code>geometry</code></td><td>Geometries, boxes and point keys</td><td><code>robust</code>, <code>rules</code></td></tr>
+<tr><td><code>index</code></td><td>Tree of boxes, strips of boxes and the sort</td><td><code>geometry</code></td></tr>
+<tr><td><code>node</code></td><td>The directions around one point</td><td><code>geometry</code>, <code>index</code>, <code>robust</code>, <code>rules</code></td></tr>
+<tr><td><code>edges</code></td><td>The points where edges meet</td><td><code>geometry</code>, <code>index</code>, <code>node</code>, <code>robust</code></td></tr>
+<tr><td><code>locate</code></td><td>The place of a point in a geometry</td><td><code>edges</code>, <code>geometry</code>, <code>index</code>, <code>node</code>, <code>robust</code>, <code>rules</code></td></tr>
+<tr><td><code>relate</code></td><td>The entry point: predicates, matrix and patterns</td><td>all of the crates above</td></tr>
+<tr><td><code>repair</code></td><td>Validity and repair, as <code>GEOSisValid</code> and <code>GEOSMakeValid</code></td><td><code>geometry</code>, <code>index</code>, <code>robust</code>, <code>rules</code></td></tr>
+<tr><td><code>batch</code></td><td>One question about many pairs, on many threads</td><td><code>relate</code>, <code>geometry</code>, <code>rules</code></td></tr>
+<tr><td><code>cli</code></td><td>Test program for parity and times</td><td><code>batch</code>, <code>relate</code>, <code>repair</code>, <code>geometry</code>, <code>robust</code>, <code>rules</code></td></tr>
+</tbody>
+</table></div>
+</section>
+<section id="requirements"><h2>Requirements</h2>
+<ul>
+<li>A machine with x86-64 Linux. Rattle has no other target at the pinned commit, so ARM and macOS do not work.</li>
+<li>A processor with the x86-64-v3 instructions. These include AVX2.</li>
+<li>Rust, to build Rattle.</li>
+<li><a href="https://github.com/bazelbuild/bazelisk">Bazelisk</a>. It gets Bazel 9.3.1, the version in <code>.bazelversion</code>.</li>
+<li>Rattle at commit <code>3237c1496bb7566637d2bacf51c67d8c984d4e56</code>.</li>
+<li>GEOS 3.15.1, for the parity tests only.</li>
+</ul>
+</section>
+<section id="installation"><h2>Installation</h2>
+<ol>
+<li>Clone Rattle.</li>
+<li>Check out the pinned commit of Rattle.</li>
+<li>In the <code>antt/</code> folder of Rattle, add the Rust target.
+<pre><code>rustup target add x86_64-unknown-linux-musl</code></pre></li>
+<li>In the <code>rattle/</code> folder of Rattle, build the compiler. This took 1 hour 56 minutes with <code>JOBS=64</code>.
+<pre><code>JOBS=64 ./bootstrap.sh</code></pre></li>
+<li>In the root of rattle-geo, make the file <code>user.bazelrc</code>. Put the path of Rattle in it.
+<pre><code>common --override_module=rattle=/path/to/rattle/rattle</code></pre></li>
+<li>Build the library. This also checks each proof.
+<pre><code>bazel build //...</code></pre></li>
+<li>Run the unit tests. The result shows that 10 tests pass.
+<pre><code>bazel test //...</code></pre></li>
+</ol>
+<h3 id="remote">Use a remote machine</h3>
+<p>If your computer is a Mac, build on a remote machine. <code>on.sh</code> sends the files and then runs a command there. The remote machine must have the parts in the table.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Path on the remote machine</th><th scope="col">Contents</th></tr></thead>
+<tbody>
+<tr><td><code>~/rattle-work/bin</code></td><td><code>bazel</code></td></tr>
+<tr><td><code>~/rattle-work/user.bazelrc</code></td><td>The path of Rattle on that machine</td></tr>
+<tr><td><code>~/.local/geos-3.15.1</code></td><td>GEOS, for the parity tests</td></tr>
+</tbody>
+</table></div>
+<p class="warning">Do not run <code>on.sh</code> on a machine where a job uses <code>~/rattle-work/geo</code>. The script replaces that folder, and the job can fail.</p><pre><code>./on.sh HOST &#x27;bazel test //...&#x27;</code></pre>
+</section>
+<section id="configuration"><h2>Configuration</h2>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Default</th><th scope="col">Effect</th></tr></thead>
+<tbody>
+<tr><td><code>user.bazelrc</code></td><td>file</td><td>none</td><td>Gives the path of Rattle. Git ignores this file.</td></tr>
+<tr><td><code>GEOS_CONFIG</code></td><td>environment variable, path</td><td><code>~/.local/geos-3.15.1/bin/geos-config</code>, then <code>geos-config</code> on the <code>PATH</code></td><td>Selects GEOS for the parity tests.</td></tr>
+<tr><td><code>SUBJECT</code></td><td>environment variable, path</td><td><code>bazel-bin/cli/cli</code></td><td>Selects the program that the parity tests examine.</td></tr>
+<tr><td><code>TIMEOUT</code></td><td>environment variable, seconds</td><td><code>300</code></td><td>Limits the time of one part of a parity run.</td></tr>
+<tr><td><code>CORE</code></td><td>environment variable, number</td><td><code>4</code></td><td>Selects the processor core for <code>bench/bench.py</code>.</td></tr>
+<tr><td><code>o3</code></td><td>attribute of <code>rattle_binary</code>, boolean</td><td><code>False</code></td><td>Makes an optimized program. The proofs stay on.</td></tr>
+</tbody>
+</table></div>
+</section>
+<section id="usage"><h2>Usage</h2>
+<h3 id="examples">Run an example</h3>
+<ol><li>Run the smallest example.
+<pre><code>bazel run //examples/square</code></pre>The output ends with this line.
+<pre><code>all good</code></pre></li>
+<li>Run the example with all ten predicates.
+<pre><code>bazel run //examples/predicates</code></pre>The output ends with these lines.
+<pre><code>playground: intersects, within, covered by (2FF1FF212)
+garden next door: intersects, touches (FF2F11212)
+building site: intersects, overlaps (212101212)
+footpath: intersects, crosses (101FF0212)
+duck in the pond: disjoint (FF0FFF212)
+gate: intersects, touches, covered by (F0FFFF212)
+a ring that isn&#x27;t closed: Some(BadRing)</code></pre></li>
+<li>Run the example that repairs a polygon.
+<pre><code>bazel run //examples/repaired</code></pre>The output ends with these lines.
+<pre><code>valid before: Ok(false), after: Ok(true)
+parts after: [MultiPolygon, Polygon, Polygon]
+(5 2) within before: Ok(false), after: Ok(true)</code></pre></li></ol>
+<h3 id="first">Examine a first program</h3>
+<p>This is the program of <code>examples/square</code>. It makes one square and two points. Then it makes three checks.</p><pre><code>//! The smallest one: makes a square and two points with a `Builder`, and asks if each point is in the square.
+
+use geometry::geom::{Builder, Geom, Kind};
+use relate::engine::{Predicate, test};
+
+fn shape(kind: Kind, vertices: &amp;[(f64, f64)]) -&gt; Geom {
+    let mut to = Builder::new();
+    to.begin(kind);
+    to.ring();
+    for &amp;(x, y) in vertices {
+        to.vertex(x, y);
+    }
+    to.end();
+    to.finish().expect(&quot;a good shape&quot;)
+}
+
+fn main() {
+    // A polygon&#x27;s last vertex repeats its first.
+    let square = shape(Kind::Polygon, &amp;[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0), (0.0, 0.0)]);
+    let inside = shape(Kind::Point, &amp;[(1.0, 1.0)]);
+    let border = shape(Kind::Point, &amp;[(4.0, 2.0)]);
+
+    assert!(test(Predicate::Within, &amp;inside, &amp;square) == Ok(true));
+    assert!(test(Predicate::Within, &amp;border, &amp;square) == Ok(false)); // the border is not &quot;within&quot;
+    assert!(test(Predicate::CoveredBy, &amp;border, &amp;square) == Ok(true)); // but it is &quot;covered by&quot;
+    println!(&quot;all good&quot;);
+}</code></pre>
+<figure><svg viewBox="0 0 600 230" width="600" style="max-width:100%;height:auto" role="img" aria-labelledby="f2t"><title id="f2t">A point inside a square and a point on its border</title><rect class="c" x="60" y="25" width="180" height="180"/><circle class="p" cx="105" cy="160" r="6"/><circle class="p" cx="240" cy="115" r="6"/><text x="118" y="165" class="l">(1, 1)</text><text x="252" y="110" class="l">(4, 2)</text><text x="340" y="70" class="l">(1, 1): Within is true.</text><text x="340" y="92" class="l">(1, 1): CoveredBy is true.</text><text x="340" y="140" class="l">(4, 2): Within is false.</text><text x="340" y="162" class="l">(4, 2): CoveredBy is true.</text></svg><figcaption>Figure 2. The border of the square is not part of <code>Within</code>. It is part of <code>CoveredBy</code>.</figcaption></figure>
+<h3 id="project">Use the library in your project</h3>
+<ol>
+<li>Make a new folder.</li>
+<li>Copy <code>.bazelversion</code> from rattle-geo into the folder.</li>
+<li>Make the file <code>.bazelrc</code>.
+<pre><code>common --override_module=rattle=/path/to/rattle/rattle
+common --override_module=rattle-geo=/path/to/rattle-geo
+build --incompatible_strict_action_env</code></pre></li>
+<li>Make the file <code>MODULE.bazel</code>.
+<pre><code>module(name = &quot;my_project&quot;)
+
+bazel_dep(name = &quot;rattle&quot;)
+bazel_dep(name = &quot;rattle-geo&quot;)</code></pre></li>
+<li>Make the file <code>BUILD.bazel</code>.
+<pre><code>load(&quot;@rattle//bazel:rules.bzl&quot;, &quot;rattle_binary&quot;)
+
+rattle_binary(
+    name = &quot;my_project&quot;,
+    o3 = True,
+    deps = [
+        &quot;@rattle//library/std&quot;,
+        &quot;@rattle-geo//batch&quot;,
+        &quot;@rattle-geo//geometry&quot;,
+        &quot;@rattle-geo//index&quot;,
+        &quot;@rattle-geo//relate&quot;,
+        &quot;@rattle-geo//repair&quot;,
+    ],
+)</code></pre></li>
+<li>Write your program in <code>src/main.rs</code>.</li>
+<li>Run the program.
+<pre><code>bazel run //:my_project</code></pre></li>
+</ol>
+<p>These steps were run on 2026-12-21, on a remote machine. The program was that of <code>examples/repaired</code>.</p>
+<h3 id="make">Make a geometry</h3>
+<p>Call <code>begin</code>, then the calls in the table, then <code>end</code>. Call <code>finish</code> last. It returns an error if the geometry is not correct.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Type</th><th scope="col">Calls between <code>begin</code> and <code>end</code></th></tr></thead>
+<tbody>
+<tr><td><code>Point</code></td><td><code>ring</code>, then one <code>vertex</code></td></tr>
+<tr><td><code>Line</code>, <code>LinearRing</code></td><td><code>ring</code>, then each <code>vertex</code></td></tr>
+<tr><td><code>Polygon</code></td><td>For each ring, shell first: <code>ring</code>, then each <code>vertex</code>. The last vertex is equal to the first.</td></tr>
+<tr><td><code>MultiPoint</code>, <code>MultiLine</code>, <code>MultiPolygon</code>, <code>Collection</code></td><td>Each member, with its own <code>begin</code> and <code>end</code></td></tr>
+</tbody>
+</table></div>
+<p>For an empty geometry, do not call <code>vertex</code>.</p>
+<p>The library reads no file format. To read WKB, copy <code>examples/shapes/src/wkb.rs</code> into your project. <strong>WKB</strong> is the binary format of PostGIS, Shapely and GeoParquet.</p>
+<h3 id="predicates">Use a predicate</h3>
+<p>Read a predicate from left to right. <code>test(Within, a, b)</code> asks if <code>a</code> is within <code>b</code>.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Predicate</th><th scope="col">True if</th></tr></thead>
+<tbody>
+<tr><td><code>Intersects</code></td><td>They share a minimum of one point.</td></tr>
+<tr><td><code>Disjoint</code></td><td>They share no point.</td></tr>
+<tr><td><code>Contains</code>, <code>Within</code></td><td>One has all of the other, and their interiors meet.</td></tr>
+<tr><td><code>Covers</code>, <code>CoveredBy</code></td><td>One has all of the other. The border counts.</td></tr>
+<tr><td><code>Touches</code></td><td>They meet, but their interiors do not meet.</td></tr>
+<tr><td><code>Crosses</code></td><td>They go through each other, as a line and a polygon do.</td></tr>
+<tr><td><code>Overlaps</code></td><td>They have the same dimension and share a part, but each has more.</td></tr>
+<tr><td><code>Equals</code></td><td>They have the same points.</td></tr>
+</tbody>
+</table></div>
+<h3 id="matrix">Use the matrix</h3>
+<pre><code>use relate::engine::{relate, relate_pattern};
+
+let cells = relate(&amp;point, &amp;square).expect(&quot;a matrix&quot;).cells(); // nine numbers, row by row
+let matches = relate_pattern(&amp;point, &amp;square, b&quot;T*F**F***&quot;);    // the pattern of `within`</code></pre>
+<p>The rows are the interior, the boundary and the exterior of <code>a</code>. The columns are the same parts of <code>b</code>.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Number in a cell</th><th scope="col">Text in GEOS</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td><code>F</code></td><td>The parts share nothing.</td></tr>
+<tr><td>1</td><td><code>0</code></td><td>They share points.</td></tr>
+<tr><td>2</td><td><code>1</code></td><td>They share lines.</td></tr>
+<tr><td>3</td><td><code>2</code></td><td>They share areas.</td></tr>
+</tbody>
+</table></div>
+<h3 id="many">Ask many questions</h3>
+<p>If you have one geometry and many others, use <code>Prepared</code>. It keeps an index of the geometry between calls. The prepared geometry is always <code>a</code>.</p>
+<pre><code>use relate::engine::{Predicate, Prepared};
+
+let prepared = Prepared::new(&amp;square);
+for point in &amp;points {
+    let is_inside = prepared.test(Predicate::Contains, point).expect(&quot;an answer&quot;);
+}</code></pre>
+<p>If you have many pairs, use <code>batch</code>. It divides the pairs between threads. The answers have the order of the pairs.</p>
+<pre><code>use batch::{Pair, Threads};
+
+let pairs: Vec&lt;Pair&lt;&#x27;_&gt;&gt; = points.iter().map(|point| (&amp;square, point)).collect();
+let answers = batch::test(Predicate::Contains, &amp;pairs, Threads::AtMost(8));</code></pre>
+<p>If you have many geometries on each side, find the near pairs first. Use <code>Tree</code> in the <code>index</code> crate. <code>examples/point_in_polygon</code> shows this method.</p>
+<h3 id="repair">Repair a geometry</h3>
+<p>A predicate accepts an invalid geometry and gives the answer of GEOS. That answer can be different from the answer for the repaired geometry. Repair the geometry before you use a predicate.</p>
+<ol>
+<li>Add <code>"@rattle-geo//repair"</code> to the <code>deps</code>.</li>
+<li>Use <code>is_valid</code> to examine the geometry. It gives the answer of <code>GEOSisValid</code>.</li>
+<li>If the answer is false, use <code>repair</code>. It follows <code>GEOSMakeValid</code> with the <code>linework</code> rule.</li>
+<li>Use the repaired geometry in the predicate.</li>
+</ol>
+<pre><code>use repair::make::repair;
+use repair::valid::is_valid;
+
+let fixed = if is_valid(&amp;shape) == Ok(true) { shape } else { repair(&amp;shape).expect(&quot;a repair&quot;) };
+let is_inside = test(Predicate::Within, &amp;point, &amp;fixed).expect(&quot;an answer&quot;);</code></pre>
+<p>If the geometry is valid, <code>repair</code> returns an equal copy. The figure shows the polygon of <code>examples/repaired</code>. Its hole goes out of its shell.</p>
+<figure><svg viewBox="0 0 600 240" width="600" style="max-width:100%;height:auto" role="img" aria-labelledby="f3t"><title id="f3t">A polygon before and after the repair. After the repair, the part of the hole outside the shell is a second polygon, and the point is in it.</title><text x="140" y="24" class="t">Before: not valid</text><rect class="c" x="20" y="40" width="160" height="160"/><rect class="b" x="100" y="80" width="160" height="80"/><path class="a" d="M180 80 L180 160"/><circle class="p" cx="220" cy="120" r="4"/><text x="60" y="125" class="s">shell</text><text x="140" y="125" class="s">hole</text><text x="220" y="145" class="s">(5, 2)</text><text x="460" y="24" class="t">After: valid</text><path class="c" d="M500 160 L500 200 L340 200 L340 40 L500 40 L500 80 L420 80 L420 160 z"/><rect class="c" x="500" y="80" width="80" height="80"/><circle class="p" cx="540" cy="120" r="4"/><text x="380" y="125" class="s">polygon 1</text><text x="540" y="105" class="s">polygon 2</text><text x="540" y="145" class="s">(5, 2)</text></svg>
+<figcaption>Before the repair, the point (5, 2) is not within the geometry. After the repair, the point is within polygon 2.</figcaption></figure>
+<h3 id="repair-steps">How the repair makes an area</h3>
+<ol>
+<li>The repair cuts the borders where they cross or touch. It keeps equal parts one time.</li>
+<li>It makes an area from the rings that the parts close.</li>
+<li>It removes the border of that area from the parts.</li>
+<li>It makes an area again from the parts that stay. Where this area is in the result, the repair removes it. Where it is not in the result, the repair adds it.</li>
+<li>It does the last two steps again until the parts close no ring.</li>
+</ol>
+<p>The parts that close no ring stay as lines. A vertex that is not in the result becomes a point. Thus the result can be a collection of polygons, lines and points.</p>
+<h3 id="repair-errors">Errors of the repair</h3>
+<p>If <code>repair</code> returns an error, there is no repaired geometry. GEOS can have a result for the same geometry.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Error</th><th scope="col">Cause</th></tr></thead>
+<tbody>
+<tr><td><code>NonFinite</code></td><td>A coordinate is infinite or not a number. For such a coordinate, GEOS can stop the program.</td></tr>
+<tr><td><code>Throws</code></td><td>GEOS returns an error too. An example is an invalid <code>LinearRing</code>.</td></tr>
+<tr><td><code>Unsettled</code></td><td>The parts still cross after the cut, or two parts go from a point almost on one line. GEOS can move points there. This library does not copy that.</td></tr>
+<tr><td><code>Rounding</code></td><td>The geometry is not valid, and a coordinate that is not 0 is less than 1e-100 or more than 1e100 in size. The cut can also make such a coordinate.</td></tr>
+<tr><td><code>Fault</code></td><td>The library has a fault.</td></tr>
+</tbody>
+</table></div>
+<p>"Almost on one line" means 16 units in the last place of the coordinates. This limit is from tests, not from a proof. It also stops repairs that GEOS does without a move of points.</p>
+<p>The parity tests count these errors apart from the equal results. <code>parity/known.md</code> gives the cause of each.</p>
+</section>
+<section id="testing"><h2>Tests and the gate</h2>
+<p>The <strong>gate</strong> is the set of checks before a merge. It runs on a remote machine.</p>
+<pre><code>./gate.sh HOST [COUNT] [SEED]</code></pre>
+<p>The defaults are 600000 for <code>COUNT</code> and 1 for <code>SEED</code>. One full run took 12 minutes on 2026-12-20, with all the checks below. The last line of a good run is <code>gate: all clean</code>.</p>
+<p>The gate does these checks in this order:</p>
+<ol>
+<li>No build file can skip a proof.</li>
+<li>All crates build, and all proofs pass without axioms. An <strong>axiom</strong> is a statement without a proof.</li>
+<li>All unit tests pass.</li>
+<li>The examples write the expected output.</li>
+<li>The program has no fused operations. A <strong>fused operation</strong> rounds two steps as one, which can change an answer.</li>
+<li>The self-test of the parity tests passes.</li>
+<li>2,000,000 cases of the basic arithmetic are equal to GEOS, bit for bit.</li>
+<li>The test cases of GEOS and JTS, and the fixed cases of this repository, have no mismatch.</li>
+<li>Batches on 1, 2, 3, 8 and 96 threads give the same bytes as single calls.</li>
+<li>Random cases have no mismatch. With the defaults, there are 1,860,000 cases.</li>
+<li><code>is_valid</code> has no mismatch with <code>GEOSisValid</code>.</li>
+<li><code>repair</code> has no mismatch with <code>GEOSMakeValid</code>. The check asks GEOS for the cause of each <code>Unsettled</code> and <code>Rounding</code> error.</li>
+</ol>
+<h3 id="results">Latest results</h3>
+<p>These are the results of 2026-12-20 and 2026-12-21.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Check</th><th scope="col">Cases</th><th scope="col">Mismatches</th><th scope="col">Source</th></tr></thead>
+<tbody>
+<tr><td>Full gate, random cases</td><td class=n>1,860,000</td><td class=n>0</td><td>Gate run with seed 7, on 2026-12-21</td></tr>
+<tr><td>Full gate, fixed cases</td><td class=n>4,772</td><td class=n>0</td><td>The same run</td></tr>
+<tr><td>Full gate, basic arithmetic</td><td class=n>2,000,000</td><td class=n>0</td><td>The same run</td></tr>
+<tr><td>Full gate, validity</td><td class=n>129,544</td><td class=n>0</td><td>The same run</td></tr>
+<tr><td>Full gate, repair</td><td class=n>129,544</td><td class=n>0</td><td>The same run</td></tr>
+<tr><td>Repair, seeds 2 and 3</td><td class=n>259,088</td><td class=n>0</td><td><code>results/repair.md</code></td></tr>
+<tr><td>Final check, random cases</td><td class=n>10,000,000</td><td class=n>0</td><td><code>results/final.md</code></td></tr>
+</tbody>
+</table></div>
+<p class="caution">Do not read "0 mismatches" as "all geometries repaired". The repair can return an error, and the check then finds no mismatch.</p>
+<p>This table shows the repair check of the same gate run:</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Result</th><th scope="col">Geometries</th></tr></thead>
+<tbody>
+<tr><td>Equal to GEOS. This includes valid geometries, which do not change.</td><td class=n>104,736</td></tr>
+<tr><td>Error <code>NonFinite</code></td><td class=n>13,020</td></tr>
+<tr><td>Error <code>Rounding</code></td><td class=n>5,848</td></tr>
+<tr><td>Error <code>Unsettled</code></td><td class=n>4,572</td></tr>
+<tr><td>Not read, because the input is not correct</td><td class=n>1,344</td></tr>
+<tr><td>GEOS and this library return an error</td><td class=n>24</td></tr>
+<tr><td>Mismatch</td><td class=n>0</td></tr>
+</tbody>
+</table></div>
+<p>The three errors are 18% of the geometries. The tests use many difficult geometries, so this number does not apply to map data.</p>
+<p>A test with map data used 55,484 multipolygons of time zones on 2026-12-21. All were valid, and <code>repair</code> did not change them. Thus there is no result for invalid map data.</p>
+<p>In a small number of cases, GEOS stops and this library returns an error. The tests count these as "explained". <code>parity/known.md</code> has the causes.</p>
+</section>
+<section id="performance"><h2>Measured performance</h2>
+<p>All times are medians for one call, in microseconds. They are from one core of an Intel Xeon Platinum 8559C on 2026-12-20. A lower time is better.</p>
+<h3 id="plain">Calls without an index</h3>
+<p>Each geometry has 1,000 vertices, but a point has one. The source is <code>results/final.md</code>.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Pair</th><th scope="col">Question</th><th scope="col">rattle-geo (µs)</th><th scope="col">GEOS (µs)</th></tr></thead>
+<tbody>
+<tr><td>polygon, polygon</td><td><code>intersects</code></td><td class=n>4.68</td><td class=n>9.82</td></tr>
+<tr><td>polygon, polygon</td><td><code>relate</code></td><td class=n>21.1</td><td class=n>29.5</td></tr>
+<tr><td>polygon, line</td><td><code>intersects</code></td><td class=n>3.18</td><td class=n>7.7</td></tr>
+<tr><td>polygon, line</td><td><code>relate</code></td><td class=n>12.7</td><td class=n>42.7</td></tr>
+<tr><td>line, line</td><td><code>relate</code></td><td class=n>2.96</td><td class=n>14.4</td></tr>
+<tr><td>polygon, point</td><td><code>intersects</code></td><td class=n>0.21</td><td class=n>1.02</td></tr>
+</tbody>
+</table></div>
+<h3 id="prepared">Calls with a prepared geometry</h3>
+<p>The source is <code>results/audit.md</code>. The question is <code>intersects</code>.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Prepared geometry</th><th scope="col">Other geometry</th><th scope="col">rattle-geo (µs)</th><th scope="col">GEOS (µs)</th></tr></thead>
+<tbody>
+<tr><td>Ring with 1,000 vertices</td><td>small rectangle</td><td class=n>0.391</td><td class=n>0.700</td></tr>
+<tr><td>Ring with 10,000 vertices</td><td>small rectangle</td><td class=n>0.513</td><td class=n>5.34</td></tr>
+<tr><td>Ring with 100,000 vertices</td><td>small rectangle</td><td class=n>1.38</td><td class=n>53.9</td></tr>
+<tr><td>Multipolygon with 1,000 squares</td><td>point</td><td class=n>0.870</td><td class=n>0.698</td></tr>
+<tr><td>Multipolygon with 10,000 squares</td><td>point</td><td class=n>8.61</td><td class=n>9.34</td></tr>
+</tbody>
+</table></div>
+<h3 id="repair-times">Repair</h3>
+<p>The geometries are random, not valid, and cross themselves many times. The two libraries repair all of them. The source is <code>results/repair.md</code>.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Points in a geometry</th><th scope="col">Geometries</th><th scope="col">rattle-geo (µs)</th><th scope="col">GEOS (µs)</th></tr></thead>
+<tbody>
+<tr><td>3 to 21</td><td class=n>200</td><td class=n>18.5</td><td class=n>183</td></tr>
+<tr><td>21 to 116</td><td class=n>80</td><td class=n>111</td><td class=n>2,530</td></tr>
+<tr><td>120 to 813</td><td class=n>10</td><td class=n>983</td><td class=n>25,688</td></tr>
+</tbody>
+</table></div>
+<p>Repairs of invalid map data were not measured.</p>
+<h3 id="slower">Where GEOS is faster</h3>
+<ul>
+<li>GEOS is faster for two lines that cross at almost each vertex. With 10,000 vertices, GEOS took 10.8 ms and rattle-geo took 12.7 ms.</li>
+<li>GEOS is faster for a prepared multipolygon with 1,000 squares or fewer.</li>
+<li>GEOS is up to 6% faster in five of 48 prepared rows of <code>results/final.md</code>.</li>
+</ul>
+<p>The audit made four plain calls slower by 13% to 29%. They are still faster than GEOS. <code>results/audit.md</code> has the numbers.</p>
+<h3 id="threads">Batches</h3>
+<p>On 8 threads, a batch was 5.1 to 7.4 times as fast as on one thread. The source is <code>results/phase11.md</code>.</p>
+</section>
+<section id="troubleshooting"><h2>Troubleshooting</h2>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Symptom</th><th scope="col">Cause</th><th scope="col">Fix</th></tr></thead>
+<tbody>
+<tr><td><code>contains</code> or <code>within</code> is false for a point on the border.</td><td>The border is not part of these predicates.</td><td>Use <code>covers</code>, <code>coveredBy</code> or <code>intersects</code>.</td></tr>
+<tr><td><code>finish</code> returns <code>BadRing</code>.</td><td>A ring is not closed, is too short, or is a hole in an empty shell.</td><td>Make the last vertex equal to the first vertex.</td></tr>
+<tr><td><code>finish</code> returns <code>BadLength</code>.</td><td>A point has more than one vertex, or a line has one vertex.</td><td>Correct the number of vertices.</td></tr>
+<tr><td><code>finish</code> returns <code>BadStructure</code>.</td><td>The calls do not nest, or a member has the wrong type.</td><td>Examine the order of <code>begin</code>, <code>ring</code> and <code>end</code>.</td></tr>
+<tr><td>A call returns <code>NonFinite</code>.</td><td>The answer depends on a coordinate that is infinite or not a number.</td><td>Remove that coordinate from the input.</td></tr>
+<tr><td>A call returns <code>BadPattern</code>.</td><td>The pattern does not have nine symbols, or has an unknown symbol.</td><td>Use nine symbols from <code>T</code>, <code>F</code>, <code>0</code>, <code>1</code>, <code>2</code> and <code>*</code>.</td></tr>
+<tr><td>A call returns <code>EmptyLine</code>.</td><td>A collection with an empty line met an empty geometry. GEOS stops here.</td><td>Remove the empty line from the collection.</td></tr>
+<tr><td>A call returns <code>Fault</code>.</td><td>The library has a fault. No test has shown this error.</td><td>Report the input.</td></tr>
+<tr><td><code>repair</code> returns <code>Unsettled</code>.</td><td>Two parts of the border are almost on one line, or cross after the cut.</td><td>Repair this geometry with GEOS. Then make sure that the result is correct.</td></tr>
+<tr><td><code>repair</code> returns <code>Rounding</code>.</td><td>A coordinate is too small or too large.</td><td>Change the unit of the coordinates.</td></tr>
+<tr><td><code>repair</code> returns <code>Throws</code>.</td><td>GEOS has no repair for this geometry.</td><td>Correct the input.</td></tr>
+<tr><td>A build shows <code>are both crates named</code>.</td><td>Two crates have the same name.</td><td>Give one crate a different name.</td></tr>
+<tr><td>A change has no effect on the program.</td><td>The build failed, and the old program is still there.</td><td>Examine the exit code of <code>bazel build</code>.</td></tr>
+<tr><td><code>gate: a build file may skip a proof</code></td><td>A build file contains <code>proved</code>, <code>unproved</code> or <code>axioms</code>.</td><td>Remove that attribute.</td></tr>
+<tr><td><code>run.sh: no …/cli: run bazel build //cli</code></td><td>The test program is not built.</td><td>Run <code>bazel build //cli</code>.</td></tr>
+<tr><td><code>oracle: GEOS is …, and the tests need 3.15.1-</code></td><td>The tests found a different version of GEOS.</td><td>Set <code>GEOS_CONFIG</code> to the <code>geos-config</code> of GEOS 3.15.1.</td></tr>
+<tr><td><code>ssh: connect to host … Operation timed out</code></td><td>The remote machine is off, or there is no network path to it.</td><td>Examine the network connection. Then run the command again.</td></tr>
+</tbody>
+</table></div>
+</section>
+<section id="chat"><h2>Use from a chat (MCP)</h2>
+<p>An <strong>MCP server</strong> gives tools to a chat, such as Claude Code. The server in <code>server/</code> keeps shapes under names for one session.</p>
+<p>GEOS 3.15.1 makes the shapes. rattle-geo repairs the shapes and answers the questions, on a machine with Rattle. The server itself runs on any computer, also on a Mac. The library does not link GEOS. Each result tells which of the two made it. The results of GEOS have no proofs.</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Tool</th><th scope="col">Function</th><th scope="col">By</th></tr></thead>
+<tbody>
+<tr><td><code>put</code>, <code>show</code>, <code>names</code>, <code>remove</code></td><td>Keeps, shows, lists or removes a shape. Shapes come in as WKT.</td><td>Shapely</td></tr>
+<tr><td><code>buffer</code></td><td>Makes the area within a distance of a shape.</td><td>GEOS</td></tr>
+<tr><td><code>cut</code></td><td>Keeps the part of A inside B, or outside B.</td><td>GEOS</td></tr>
+<tr><td><code>split</code></td><td>Cuts a shape into all of its pieces.</td><td>GEOS</td></tr>
+<tr><td><code>dissolve</code></td><td>Makes one shape from many.</td><td>GEOS</td></tr>
+<tr><td><code>repair</code></td><td>Makes a valid shape, with the linework rule.</td><td>rattle-geo</td></tr>
+<tr><td><code>test</code>, <code>relate</code></td><td>Gives a predicate or the matrix.</td><td>rattle-geo</td></tr>
+</tbody>
+</table></div>
+<h3 id="chat-setup">Set up the server</h3>
+<ol>
+<li>Install uv and GEOS 3.15.1.</li>
+<li>Build the program that repairs and answers, on a machine with Rattle.
+<pre><code>server/install.sh HOST</code></pre>The program goes to <code>~/rattle-geo-mcp/cli</code> on that machine.</li>
+<li>Add the server to Claude Code. Replace the paths and <code>HOST</code>.
+<pre><code>claude mcp add rattle-geo \
+  -e GEOS_CONFIG=/opt/homebrew/bin/geos-config \
+  -e &quot;RATTLE_GEO_CMD=ssh -o BatchMode=yes -o RemoteCommand=none -o RequestTTY=no -o ControlMaster=auto -o ControlPath=~/.ssh/rattle-geo-%h -o ControlPersist=10m HOST rattle-geo-mcp/cli&quot; \
+  -- uv run -q --script /path/to/rattle-geo/server/server.py</code></pre></li>
+<li>Start Claude Code again.</li>
+</ol>
+<p>If Shapely does not use GEOS 3.15.1, the server stops. If <code>RATTLE_GEO_CMD</code> is not set, <code>repair</code>, <code>test</code> and <code>relate</code> return an error. They never use GEOS in its place.</p>
+<p>If rattle-geo cannot repair a shape, <code>repair</code> gives the cause and keeps no result. See <a href="#repair-errors">Errors of the repair</a>.</p>
+<h3 id="chat-repair">Repair a shape before a question</h3>
+<p>Two squares that overlap make an invalid multipolygon. The linework rule of GEOS changes the overlap into a gap. A point in the overlap is then outside the shape:</p>
+<pre><code>put parcels    MULTIPOLYGON (((0 0, 6 0, 6 6, 0 6, 0 0)), ((4 4, 10 4, 10 10, 4 10, 4 4)))
+put tree       POINT (5 5)
+test contains parcels tree        true        by rattle-geo
+repair parcels -&gt; fixed           MultiPolygon, area 64, valid    by rattle-geo repair
+test contains fixed tree          false       by rattle-geo
+relate fixed tree                 FF2FF10F2   by rattle-geo</code></pre>
+<p>Examine the result of <code>repair</code> with <code>show</code> before you use it. To keep the overlap, use <code>dissolve</code> on the two squares as two shapes.</p>
+<p>From a Mac to a Linux machine, a question took 0.29 s with one open ssh connection, and 1.1 s with a new connection for each question. These are times of the network. <code>server/README.md</code> has all the details.</p>
+</section>
+<section id="limits"><h2>Limits</h2>
+<ul>
+<li>The plane is flat. Longitude and latitude are used as x and y.</li>
+<li>If a geometry crosses the 180th meridian, cut it there first.</li>
+<li>The library uses only x and y. It has no z, no m, no distance, no buffer and no reprojection.</li>
+<li>A predicate does not repair a geometry. For a polygon that crosses itself, it gives the answer of GEOS. Use <code>repair</code> first: see <a href="#repair">Repair a geometry</a>.</li>
+<li><code>repair</code> returns an error for some geometries that GEOS repairs. See <a href="#repair-errors">Errors of the repair</a>.</li>
+<li><code>repair</code> examines one geometry at a time. It does not find gaps or overlaps between two geometries.</li>
+<li><code>repair</code> has only the <code>linework</code> rule. It does not have the <code>structure</code> rule of GEOS.</li>
+<li>The predicates copy the wrong answers of GEOS. <code>parity/known.md</code> has the list.</li>
+<li>If many lines go through one point, the memory use is high. 1,000 such lines took 275 MB. Two times as many lines take approximately four times as much.</li>
+<li>The proofs do not include memory. If there is not sufficient memory, the program ends.</li>
+<li><code>batch</code> does not prepare geometries.</li>
+<li>If Linux refuses a thread, <code>batch</code> ends the program.</li>
+<li>Rattle is a research preview without maintenance. Use this library as an experiment.</li>
+</ul>
+</section>
+<section id="next"><h2>Next steps</h2>
+<p>These are ideas, not plans:</p>
+<ul>
+<li>Repair invalid map data, and count the errors.</li>
+<li>Make lines that cross at almost each vertex faster. <code>Indexed::own</code> in <code>edges/src/meet.rt</code> takes most of that time.</li>
+<li>Prepare geometries in <code>batch</code>.</li>
+</ul>
+</section>
+<section id="reference"><h2>Reference</h2>
+<h3 id="commands">Commands</h3>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Command</th><th scope="col">Function</th></tr></thead>
+<tbody>
+<tr><td><code>bazel build //...</code></td><td>Builds all crates and checks all proofs.</td></tr>
+<tr><td><code>bazel test //...</code></td><td>Runs the unit tests.</td></tr>
+<tr><td><code>./on.sh HOST 'COMMAND'</code></td><td>Sends the files to a machine and runs a command there.</td></tr>
+<tr><td><code>./gate.sh HOST [COUNT] [SEED]</code></td><td>Does all checks before a merge.</td></tr>
+<tr><td><code>examples/run.sh</code></td><td>Runs the seven examples that need no data, and compares their output.</td></tr>
+<tr><td><code>parity/run.sh --self-test</code></td><td>Examines the parity tests with GEOS on the two sides.</td></tr>
+<tr><td><code>parity/run.sh --suite</code></td><td>Runs the fixed cases.</td></tr>
+<tr><td><code>parity/run.sh --fuzz COUNT --seed N [--nonfinite] [--dense]</code></td><td>Runs random cases.</td></tr>
+<tr><td><code>parity/run.sh --batch COUNT --seed N</code></td><td>Compares batches with single calls.</td></tr>
+<tr><td><code>parity/run.sh --primitives COUNT --seed N</code></td><td>Compares the basic arithmetic, bit for bit.</td></tr>
+<tr><td><code>parity/run.sh --valid COUNT --seed N</code></td><td>Compares <code>is_valid</code> with <code>GEOSisValid</code>.</td></tr>
+<tr><td><code>parity/run.sh --repair COUNT --seed N</code></td><td>Compares <code>repair</code> with <code>GEOSMakeValid</code>.</td></tr>
+<tr><td><code>parity/run.sh --digest COUNT --seed N [--nonfinite] [--dense]</code></td><td>Makes a checksum of GEOS alone, to compare two machines.</td></tr>
+<tr><td><code>bench/bench.py [ROUNDS] [FILTER]</code></td><td>Measures single calls against GEOS.</td></tr>
+<tr><td><code>bench/threads.py [ROUNDS]</code></td><td>Measures batches against GEOS.</td></tr>
+<tr><td><code>bazel-bin/cli/cli bench-repair &lt; CASES</code></td><td>Measures <code>repair</code>, in nanoseconds for one geometry.</td></tr>
+<tr><td><code>build/oracle bench-repair &lt; CASES</code></td><td>Measures <code>GEOSMakeValid</code> in the same way.</td></tr>
+<tr><td><code>server/install.sh HOST</code></td><td>Puts the program for the MCP server on a machine.</td></tr>
+<tr><td><code>server/test_server.py</code></td><td>Runs the tests of the MCP server.</td></tr>
+</tbody>
+</table></div>
+<p>The <code>--nonfinite</code> flag adds coordinates that are infinite or not a number. The <code>--dense</code> flag makes geometries with more vertices.</p>
+<p>Before you run the programs in <code>bench/</code>, build <code>//cli</code>. Then run <code>parity/run.sh --self-test</code>, which builds the GEOS program.</p>
+<h3 id="api">Functions</h3>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Function</th><th scope="col">Result</th></tr></thead>
+<tbody>
+<tr><td><code>relate::engine::test(predicate, a, b)</code></td><td><code>Result&lt;bool, Error&gt;</code></td></tr>
+<tr><td><code>relate::engine::relate(a, b)</code></td><td><code>Result&lt;Matrix, Error&gt;</code></td></tr>
+<tr><td><code>relate::engine::relate_pattern(a, b, pattern)</code></td><td><code>Result&lt;bool, Error&gt;</code></td></tr>
+<tr><td><code>Prepared::new(a)</code>, then <code>test</code>, <code>relate</code> or <code>relate_pattern</code></td><td>The same results</td></tr>
+<tr><td><code>batch::test(predicate, pairs, threads)</code></td><td>A list with one result for each pair</td></tr>
+<tr><td><code>batch::relate(pairs, threads)</code></td><td>A list with one result for each pair</td></tr>
+<tr><td><code>batch::relate_pattern(pattern, pairs, threads)</code></td><td>A list with one result for each pair</td></tr>
+<tr><td><code>repair::valid::is_valid(a)</code></td><td><code>Result&lt;bool, Error&gt;</code></td></tr>
+<tr><td><code>repair::make::repair(a)</code></td><td><code>Result&lt;Geom, Error&gt;</code>: the repaired geometry</td></tr>
+<tr><td><code>Threads::AtMost(n)</code></td><td>Uses fewer than <code>n</code> threads if there is little work.</td></tr>
+<tr><td><code>Threads::Exactly(n)</code></td><td>Uses <code>n</code> threads, but not more than there are pairs.</td></tr>
+</tbody>
+</table></div>
+<h3 id="files">Files</h3>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Path</th><th scope="col">Contents</th></tr></thead>
+<tbody>
+<tr><td><code>README.md</code></td><td>Setup, commands and the scope of the proofs</td></tr>
+<tr><td><code>docs/GUIDE.md</code></td><td>The guide, with an example of 1,000,000 points in time zones</td></tr>
+<tr><td><code>PLAN.md</code></td><td>The design, the decisions and the result of each phase</td></tr>
+<tr><td><code>examples/</code></td><td>Eight programs and their shared helper</td></tr>
+<tr><td><code>parity/known.md</code></td><td>The behavior of GEOS that this library copies, and the cause of each <code>repair</code> error</td></tr>
+<tr><td><code>results/repair.md</code></td><td>The results and the times of the repair</td></tr>
+<tr><td><code>server/</code></td><td>The MCP server, its tests and its README</td></tr>
+<tr><td><code>parity/cases/hand.txt</code></td><td>The fixed cases of this repository</td></tr>
+<tr><td><code>results/</code></td><td>The measured times and the final check</td></tr>
+<tr><td><code>*/proofs/</code>, <code>*/specs/</code></td><td>The proofs and the specifications of each crate</td></tr>
+<tr><td><code>LICENSE</code>, <code>LICENSE-JTS</code></td><td>LGPL 2.1 for this code, and the license of JTS for <code>robust/</code></td></tr>
+</tbody>
+</table></div>
+</section>
+</main>
+</body>
+</html>

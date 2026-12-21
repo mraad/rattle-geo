@@ -1,0 +1,411 @@
+//! The input of the relate engine: flat arrays, read-only once built.
+//!
+//! `elems` holds the nested structure in document order: a container comes before its members,
+//! and `end` is the index after its last descendant. Points, lines and polygons own a run of
+//! `rings`, and each ring owns a run of coordinates. `xs` and `ys` are apart, so that one
+//! vector load gives several vertices.
+
+use crate::envelope::Envelope;
+use crate::key::{Key, key_of};
+use robust::Point;
+use rules::{A, Dim, L, NONE, P};
+
+ghost { from native.List use get_elem? };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Point,
+    Line,
+    LinearRing,
+    Polygon,
+    MultiPoint,
+    MultiLine,
+    MultiPolygon,
+    Collection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// The calls on the builder don't nest, or a member has the wrong type for its container.
+    BadStructure,
+    /// A point has more than one coordinate, or a line has exactly one.
+    BadLength,
+    /// A ring isn't closed, is too short, or is a hole in an empty shell.
+    BadRing,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Ring {
+    pub first: usize,
+    pub len: usize,
+    pub envelope: Envelope,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Elem {
+    pub kind: Kind,
+    pub end: usize,
+    pub first_ring: usize,
+    pub rings: usize,
+    /// Whether it has no vertex. A polygon with an empty shell has no holes.
+    pub is_empty: bool,
+    pub envelope: Envelope,
+}
+
+#[derive(Drop)]
+pub struct Geom {
+    pub xs: Vec<f64>,
+    pub ys: Vec<f64>,
+    pub rings: Vec<Ring>,
+    pub elems: Vec<Elem>,
+    pub has_nan: bool,
+    pub is_finite: bool,
+    pub ghost has_root: { 0 < length elems },
+    pub ghost same_length: { length xs ≡ length ys },
+    pub ghost rings_fit: { specs.RingsFit rings (length xs) },
+    pub ghost elems_fit: { specs.ElemsFit elems (length rings) },
+}
+
+impl Kind {
+    pub fn is_line(self) -> bool {
+        self == Kind::Line || self == Kind::LinearRing
+    }
+
+    /// The type of a multipoint and its kin counts even with no members.
+    fn dimension(self) -> Dim {
+        match self {
+            Kind::Point | Kind::MultiPoint => P,
+            Kind::Line | Kind::LinearRing | Kind::MultiLine => L,
+            Kind::Polygon | Kind::MultiPolygon => A,
+            Kind::Collection => NONE,
+        }
+    }
+}
+
+impl Geom {
+    /// The highest dimension of an element, or of one that isn't empty.
+    pub fn dimension(&self, only_full: bool) -> Dim {
+        let mut highest = NONE;
+        for elem in &self.elems {
+            let dim = if only_full && elem.is_empty { NONE } else { elem.kind.dimension() };
+            if dim > highest {
+                highest = dim;
+            }
+        }
+        highest
+    }
+
+    /// Such a geometry has no point where its own edges matter. Collections of one such polygon count too.
+    pub fn is_one_polygon_without_holes(&self) -> bool {
+        let mut at = 0;
+        while at < self.elems.len() {
+            let elem = self.elems[at];
+            match elem.kind {
+                Kind::Polygon => return elem.rings <= 1,
+                Kind::MultiPolygon | Kind::Collection => {}
+                _ => return false,
+            }
+            at += 1;
+            if at == elem.end {
+                return true;
+            }
+            if self.elems[at].end != elem.end {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn point(&self, i: usize) -> Point
+        requires { i < length self.now.xs }
+    {
+        Point::new(self.xs[i], self.ys[i])
+    }
+
+    pub fn has_line(&self) -> bool {
+        for elem in &self.elems {
+            if elem.kind.is_line() && !elem.is_empty {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether each line stays at its first vertex.
+    pub fn has_no_length(&self) -> bool {
+        for at in 0..self.elems.len() {
+            let elem = self.elems[at];
+            if !elem.kind.is_line() || elem.rings == 0 {
+                continue;
+            }
+            let ring = self.rings[elem.first_ring];
+            for i in 1..ring.len {
+                if !self.point(ring.first).is_at(self.point(ring.first + i)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Both ends of each line.
+    pub fn line_ends(&self) -> Vec<Key> {
+        let mut ends = Vec::new();
+        for at in 0..self.elems.len() {
+            let elem = self.elems[at];
+            if elem.kind.is_line() && elem.rings > 0 {
+                let ring = self.rings[elem.first_ring];
+                if ring.len > 0 {
+                    ends.push(key_of(self.point(ring.first)));
+                    ends.push(key_of(self.point(ring.first + (ring.len - 1))));
+                }
+            }
+        }
+        ends
+    }
+
+    /// The keys of all points, and of the first vertex of each line.
+    pub fn point_keys(&self) -> Vec<Key> {
+        let mut keys = Vec::new();
+        for at in 0..self.elems.len() {
+            let elem = self.elems[at];
+            if (elem.kind == Kind::Point || elem.kind.is_line()) && elem.rings > 0 {
+                let ring = self.rings[elem.first_ring];
+                if ring.len > 0 {
+                    keys.push(key_of(self.point(ring.first)));
+                }
+            }
+        }
+        keys
+    }
+}
+
+/// Builds a [`Geom`] by `begin`, `ring`, `vertex` and `end`, with the checks that GEOS makes.
+///
+/// The first error is kept, and `finish` returns it.
+#[derive(Drop)]
+pub struct Builder {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    rings: Vec<Ring>,
+    elems: Vec<Elem>,
+    has_nan: bool,
+    is_finite: bool,
+    nesting: Vec<usize>,
+    /// Whether `vertex` has a ring to add to.
+    in_ring: bool,
+    error: Option<Error>,
+    ghost same_length: { length xs ≡ length ys },
+    ghost rings_fit: { specs.RingsFit rings (length xs) },
+    ghost elems_fit: { specs.ElemsFit elems (length rings) },
+    ghost are_open: { (i at : ℕ) → get_elem? nesting i ≡ Some at → at < length elems },
+}
+
+impl Builder {
+    pub fn new() -> Builder {
+        Builder {
+            xs: Vec::new(),
+            ys: Vec::new(),
+            rings: Vec::new(),
+            elems: Vec::new(),
+            has_nan: false,
+            is_finite: true,
+            nesting: Vec::new(),
+            in_ring: false,
+            error: None,
+        }
+    }
+
+    /// Keeps the first error.
+    fn note(&mut self, error: Option<Error>)
+        ensures {
+            (self.new.xs ≡ self.old.xs) × (self.new.ys ≡ self.old.ys) × (self.new.rings ≡ self.old.rings)
+            × (self.new.elems ≡ self.old.elems) × (self.new.nesting ≡ self.old.nesting)
+        }
+    {
+        if self.error.is_none() {
+            self.error = error;
+        }
+    }
+
+    pub fn begin(&mut self, kind: Kind) {
+        let fits = match self.nesting.last() {
+            None => self.elems.is_empty(),
+            Some(&at) => match self.elems[at].kind {
+                Kind::MultiPoint => kind == Kind::Point,
+                Kind::MultiLine => kind.is_line(),
+                Kind::MultiPolygon => kind == Kind::Polygon,
+                Kind::Collection => true,
+                _ => false,
+            },
+        };
+        self.note(if fits { None } else { Some(Error::BadStructure) });
+        self.in_ring = false;
+        let at = self.elems.len();
+        self.nesting.push(at);
+        self.elems.push(Elem {
+            kind,
+            end: at + 1,
+            first_ring: self.rings.len(),
+            rings: 0,
+            is_empty: true,
+            envelope: Envelope::NULL,
+        });
+    }
+
+    /// Starts the coordinates of a point or a line, or the next ring of a polygon, shell first.
+    pub fn ring(&mut self) {
+        self.rings.push(Ring { first: self.xs.len(), len: 0, envelope: Envelope::NULL });
+        self.in_ring = match self.nesting.last() {
+            None => false,
+            Some(&at) => {
+                let mut elem = self.elems[at];
+                elem.rings += 1;
+                self.elems[at] = elem;
+                match elem.kind {
+                    Kind::Polygon => true,
+                    Kind::Point | Kind::Line | Kind::LinearRing => elem.rings == 1,
+                    _ => false,
+                }
+            }
+        };
+        self.note(if self.in_ring { None } else { Some(Error::BadStructure) });
+    }
+
+    pub fn vertex(&mut self, x: f64, y: f64) {
+        let rings = self.rings.len();
+        if !self.in_ring || rings == 0 {
+            self.note(Some(Error::BadStructure));
+            return;
+        }
+        let mut ring = self.rings[rings - 1];
+        ring.len += 1;
+        self.rings[rings - 1] = ring;
+        self.xs.push(x);
+        self.ys.push(y);
+        self.has_nan = self.has_nan || x.is_nan() || y.is_nan();
+        self.is_finite = self.is_finite && x.is_finite() && y.is_finite();
+    }
+
+    pub fn end(&mut self) {
+        self.in_ring = false;
+        let at = match self.nesting.pop() {
+            None => {
+                self.note(Some(Error::BadStructure));
+                return;
+            }
+            Some(at) => at,
+        };
+        let mut elem = self.elems[at];
+        elem.end = self.elems.len();
+        self.end_rings(elem);
+        (elem.is_empty, elem.envelope) = self.extent(at, elem);
+        self.elems[at] = elem;
+    }
+
+    fn end_rings(&mut self, elem: Elem)
+        requires { elem.first_ring + elem.rings ≤ length self.old.rings }
+        ensures {
+            (self.new.elems ≡ self.old.elems) × (self.new.nesting ≡ self.old.nesting)
+            × (length self.new.rings ≡ length self.old.rings)
+        }
+    {
+        for number in 0..elem.rings {
+            self.end_ring(elem.kind, elem.first_ring, elem.first_ring + number);
+        }
+    }
+
+    /// `shell` is the first ring of the same element.
+    fn end_ring(&mut self, kind: Kind, shell: usize, i: usize)
+        requires { (shell < length self.old.rings) × (i < length self.old.rings) }
+        ensures {
+            (self.new.elems ≡ self.old.elems) × (self.new.nesting ≡ self.old.nesting)
+            × (length self.new.rings ≡ length self.old.rings)
+        }
+    {
+        let mut ring = self.rings[i];
+        let Ring { first, len, .. } = ring;
+        let is_closed = len > 0 && {
+            // A NaN differs from itself, so a ring that starts at one is never closed.
+            let last = first + (len - 1);
+            self.xs[first] == self.xs[last] && self.ys[first] == self.ys[last]
+        };
+        let is_in_shell = self.rings[shell].len > 0;
+        ring.envelope = Envelope::of_points(&self.xs[first..first + len], &self.ys[first..first + len]);
+        self.rings[i] = ring;
+        self.note(match kind {
+            Kind::Point if len > 1 => Some(Error::BadLength),
+            Kind::Line if len == 1 => Some(Error::BadLength),
+            Kind::LinearRing | Kind::Polygon if len > 0 && !(is_closed && len >= 3 && is_in_shell) => {
+                Some(Error::BadRing)
+            }
+            _ => None,
+        });
+    }
+
+    /// Whether an element is empty, and its box, once those of its rings and members are known.
+    fn extent(&self, at: usize, elem: Elem) -> (bool, Envelope)
+        requires { (at < elem.end) × (elem.end ≤ length self.now.elems) × (elem.first_ring + elem.rings ≤ length self.now.rings) }
+    {
+        match elem.kind {
+            Kind::Point | Kind::Line | Kind::LinearRing | Kind::Polygon => {
+                if elem.rings == 0 {
+                    return (true, Envelope::NULL);
+                }
+                let ring = self.rings[elem.first_ring];
+                if ring.len == 0 {
+                    (true, Envelope::NULL)
+                } else if elem.kind == Kind::Point {
+                    (false, Envelope::of_point(self.xs[ring.first], self.ys[ring.first]))
+                } else {
+                    (false, ring.envelope)
+                }
+            }
+            _ => {
+                let (mut is_empty, mut all) = (true, Envelope::NULL);
+                let mut member = at + 1;
+                while member < elem.end {
+                    let it = self.elems[member];
+                    is_empty = is_empty && it.is_empty;
+                    all.include(it.envelope);
+                    member = it.end;
+                }
+                (is_empty, all)
+            }
+        }
+    }
+
+    pub fn finish(self) -> Result<Geom, Error> {
+        if !self.nesting.is_empty() || self.elems.is_empty() {
+            return Err(self.error.unwrap_or(Error::BadStructure));
+        }
+        let Builder { xs, ys, rings, elems, has_nan, is_finite, nesting: _, in_ring: _, error } = self;
+        match error {
+            Some(error) => Err(error),
+            None => Ok(Geom { xs, ys, rings, elems, has_nan, is_finite }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[partial]
+    fn a_vertex_needs_an_open_ring() {
+        let mut ended = Builder::new();
+        ended.begin(Kind::Point);
+        ended.ring();
+        ended.vertex(1.0, 2.0);
+        ended.end();
+        ended.vertex(3.0, 4.0);
+        assert!(matches!(ended.finish(), Err(Error::BadStructure)));
+
+        let mut between = Builder::new();
+        between.begin(Kind::MultiPoint);
+        between.vertex(1.0, 2.0);
+        between.end();
+        assert!(matches!(between.finish(), Err(Error::BadStructure)));
+    }
+}

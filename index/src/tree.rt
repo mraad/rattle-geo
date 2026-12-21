@@ -1,0 +1,138 @@
+//! A packed tree of boxes, with the shape that GEOS gives its own. Which pairs of boxes come first shows in
+//! answers: a predicate can be settled before an infinite coordinate makes GEOS fail.
+
+use crate::sort::sort_by_number;
+use geometry::envelope::Envelope;
+use std::marker::Unconditional;
+
+const MEMBERS: usize = 10;
+
+#[derive(Clone, Copy)]
+struct Node {
+    envelope: Envelope,
+    /// For a leaf, the place of its box in the input.
+    item: usize,
+    /// The nodes right below this one.
+    first: usize,
+    end: usize,
+}
+
+#[derive(Drop)]
+pub struct Tree {
+    /// The leaves, and then each level above them. The last one is the root.
+    nodes: Vec<Node>,
+    leaves: usize,
+    ghost has_leaves: { leaves ≤ length nodes },
+}
+
+impl Tree {
+    /// None of the boxes may have a NaN.
+    pub fn new<T>(items: &[T], envelope_of: impl Fn(&T) -> Envelope + Unconditional + Drop) -> Tree {
+        let mut nodes = Vec::with_capacity(items.len().saturating_add(items.len() / 4));
+        for item in 0..items.len() {
+            nodes.push(Node { envelope: envelope_of(&items[item]), item, first: 0, end: 0 });
+        }
+        let leaves = nodes.len();
+        let mut level = 0;
+        while nodes.len() - level > 1 {
+            let next = nodes.len();
+            add_parents(&mut nodes, level);
+            level = next;
+        }
+        Tree { nodes, leaves }
+    }
+
+    /// Calls `act` with each item whose box meets this one, until it returns false.
+    pub fn near<E>(
+        &self,
+        envelope: &Envelope,
+        act: &mut (impl FnMut(usize) -> Result<bool, E> + Unconditional),
+    ) -> Result<(), E> {
+        if self.nodes.len() > 0 {
+            self.visit(self.nodes.len() - 1, envelope, &mut |_, item| act(item))?;
+        }
+        Ok(())
+    }
+
+    /// Calls `act` with each pair of items whose boxes meet. If it returns false, only the pairs with the same
+    /// first item are skipped, as in GEOS.
+    pub fn pairs<E>(
+        &self,
+        act: &mut (impl FnMut(usize, usize) -> Result<bool, E> + Unconditional),
+    ) -> Result<(), E> {
+        for one in 0..self.leaves {
+            let Node { envelope, item, .. } = self.nodes[one];
+            self.visit(self.nodes.len() - 1, &envelope, &mut |leaf, other| {
+                if leaf <= one { Ok(true) } else { act(item, other) }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Calls `act` with the place and the item of each leaf that is wanted.
+    fn visit<E>(
+        &self,
+        at: usize,
+        envelope: &Envelope,
+        act: &mut (impl FnMut(usize, usize) -> Result<bool, E> + Unconditional),
+    ) -> Result<bool, E>
+        requires { at < length self.now.nodes }
+    {
+        let node = self.nodes[at];
+        if !node.envelope.meets(envelope) {
+            return Ok(true);
+        }
+        if at < self.leaves {
+            return act(at, node.item);
+        }
+        // All nodes below come before this one, so `at` changes nothing here. It shows that this ends.
+        for below in node.first..node.end.min(at) {
+            if !self.visit(below, envelope, act)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Sorts a level by x, cuts it into slices, sorts each one by y, and groups what is next to each other.
+fn add_parents(nodes: &mut Vec<Node>, level: usize)
+    requires { level + 1 < length nodes.old }
+    ensures { (length nodes.old < length nodes.new) × (length nodes.new - length nodes.old < length nodes.old - level) }
+{
+    let end = nodes.len();
+    let groups = (end - level).div_ceil(MEMBERS);
+    let mut slices = 1;
+    while slices * slices < groups {
+        slices += 1;
+    }
+    let each = (end - level).div_ceil(slices);
+    sort_by_number(&mut nodes[level..end], |node| node.envelope.middle().0);
+    let mut start = level;
+    while start < end {
+        let stop = if end - start < each { end } else { start + each };
+        sort_by_number(&mut nodes[start..stop], |node| node.envelope.middle().1);
+        add_groups(nodes, start, stop);
+        start = stop;
+    }
+}
+
+/// Adds a parent for each few nodes in a row.
+fn add_groups(nodes: &mut Vec<Node>, start: usize, stop: usize)
+    requires { (start < stop) × (stop ≤ length nodes.old) }
+    ensures {
+        (length nodes.old < length nodes.new) × (length nodes.new ≤ length nodes.old + (stop - start))
+        × (start + 1 < stop → length nodes.new < length nodes.old + (stop - start))
+    }
+{
+    let mut first = start;
+    while first < stop {
+        let last = if stop - first < MEMBERS { stop } else { first + MEMBERS };
+        let mut envelope = nodes[first].envelope;
+        for below in first + 1..last {
+            envelope.include(nodes[below].envelope);
+        }
+        nodes.push(Node { envelope, item: 0, first, end: last });
+        first = last;
+    }
+}

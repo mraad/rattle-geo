@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "locate",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//edges",
+        "//geometry",
+        "//index",
+        "//node",
+        "//robust",
+        "//rules",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "locate_test",
+    size = "small",
+    crate = ":locate",
+)

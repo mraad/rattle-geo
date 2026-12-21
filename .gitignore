@@ -1,0 +1,8 @@
+/build
+/bazel-*
+/user.bazelrc
+/MODULE.bazel.lock
+/parity/cases/found.txt
+__pycache__/
+.DS_Store
+/CLAUDE.local.md

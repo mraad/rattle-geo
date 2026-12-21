@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.contracts.crate.given use count-given
+from Rattle.contracts.specs use count as marked
+from RattleGenerated.Prelude use length, ◌+◌, ◌≡◌, ◌≤◌
+
+-- Before each round: what is found so far, and the marks in the rest of the list, are all the marks.
+abbrev pub count {𝓁} : count-given {𝓁, _}
+count = record {
+  loop-mark = λ now.
+      (now.found + marked now.mark-iterator ≡ marked now.marks.now)
+      × (now.found + length now.mark-iterator ≤ length now.marks.now);
+}

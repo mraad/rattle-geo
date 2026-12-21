@@ -1,0 +1,439 @@
+//! Where a point is in a geometry.
+
+use crate::reading::{coordinates, vertex};
+use edges::meet::sections_at;
+use edges::stop::{Stop, item};
+use geometry::envelope::Envelope;
+use geometry::geom::{Geom, Kind, Ring};
+use geometry::key::{Key, coordinates_of, key_of};
+use geometry::points::Points;
+use index::strip::Strip;
+use index::tree::Tree;
+use node::around::is_covered;
+use robust::{Point, is_on_one, place_after};
+use rules::{A, Dim, L, NONE, P, Place};
+use std::cell::OnceCell;
+use std::marker::Unconditional;
+use std::ops::Range;
+
+/// The polygons that aren't empty, with a tree of their boxes.
+#[derive(Drop)]
+struct Members {
+    polygons: Vec<usize>,
+    tree: Tree,
+}
+
+#[derive(Drop)]
+pub struct Locator<'a> {
+    geom: &'a Geom,
+    /// An index of each ring, filled when it is first needed. None if the geometry isn't prepared, or has a NaN.
+    strips: Option<OnceCell<Vec<Option<Strip>>>>,
+    /// The members of a multipolygon, for the same geometries. Also filled when it is first needed.
+    members: OnceCell<Members>,
+    /// The elements that are a line and not empty.
+    lines: Vec<usize>,
+    boundary: Points,
+    /// The polygons that aren't empty. A multipolygon counts as one.
+    areas: Vec<usize>,
+    points: Points,
+}
+
+impl Locator<'_> {
+    /// `with_nan` has to be set if this geometry or the other one has a NaN.
+    pub fn new(geom: &Geom, with_nan: bool) -> Locator<'_> {
+        let (mut points, mut lines, mut areas) = (Vec::new(), Vec::new(), Vec::new());
+        let mut end = 0;
+        for at in 0..geom.elems.len() {
+            let elem = geom.elems[at];
+            if elem.is_empty {
+                continue;
+            }
+            match elem.kind {
+                Kind::Point if elem.rings > 0 => {
+                    let Ring { first, len, .. } = geom.rings[elem.first_ring];
+                    if len > 0 {
+                        points.push(key_of(Point::new(geom.xs[first], geom.ys[first])));
+                    }
+                }
+                Kind::Line | Kind::LinearRing => lines.push(at),
+                Kind::Polygon | Kind::MultiPolygon if at >= end => {
+                    areas.push(at);
+                    end = elem.end;
+                }
+                _ => {}
+            }
+        }
+        Locator {
+            geom,
+            strips: None,
+            members: OnceCell::new(),
+            lines,
+            boundary: Points::line_boundary(geom, with_nan),
+            areas,
+            points: Points::new(points, with_nan),
+        }
+    }
+
+    /// With an index of each line and ring, for many points.
+    pub fn prepared(geom: &Geom) -> Locator<'_> {
+        let mut to = Locator::new(geom, geom.has_nan);
+        if !geom.has_nan {
+            to.strips = Some(OnceCell::new());
+        }
+        to
+    }
+
+    /// It leaves out no segment that could give an error, and keeps their order. So it also works for a point that
+    /// isn't finite.
+    fn strip(&self, ring: usize) -> Option<&Strip> {
+        let Some(strips) = &self.strips else { return None };
+        if strips.get().is_none() {
+            let _ = strips.set(strips_of(self.geom));
+        }
+        // Without a strip, the whole ring is searched.
+        match strips.get() {
+            Some(strips) if ring < strips.len() => strips[ring].as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Calls `act` with segments in a row of a line or ring, by their first points in it, until it returns false. Those that
+    /// it leaves out have a box that doesn't meet this one. It keeps the order.
+    pub fn segments_near(
+        &self,
+        ring: usize,
+        near: &Envelope,
+        act: &mut (impl FnMut(Range<usize>) -> Result<bool, Stop> + Unconditional),
+    ) -> Result<(), Stop> {
+        let len = item(&self.geom.rings, ring)?.len;
+        match self.strip(ring) {
+            Some(strip) => strip.find(&|envelope| envelope.meets(near), act),
+            None => {
+                act(0..len.saturating_sub(1))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The members of the only multipolygon whose box has a point, in order. None if there is no index, or if other polygons
+    /// are beside it: then the tree would be searched again for each.
+    fn members_at(&self, x: f64, y: f64) -> Result<Option<Vec<usize>>, Stop> {
+        if self.strips.is_none() || self.areas.len() != 1 {
+            return Ok(None);
+        }
+        if self.members.get().is_none() {
+            let _ = self.members.set(members_of(self.geom));
+        }
+        let Some(members) = self.members.get() else { return Ok(None) };
+        let mut found = Vec::new();
+        members.tree.near(&Envelope::of_point(x, y), &mut |i| -> Result<bool, Stop> {
+            found.push(item(&members.polygons, i)?);
+            Ok(true)
+        })?;
+        found.sort_unstable();
+        Ok(Some(found))
+    }
+
+    pub fn has_line_boundary(&self) -> bool {
+        !self.boundary.list().is_empty()
+    }
+
+    pub fn has_areas(&self) -> bool {
+        !self.areas.is_empty()
+    }
+
+    /// The place of a vertex of any geometry, and the dimension of what is there.
+    /// Polygons come before lines, and lines before points.
+    pub fn locate(&self, of: &Geom, at: usize) -> Result<(Place, Dim), Stop> {
+        let place = self.in_areas(key_of(vertex(of, at)?), None)?;
+        if place != Place::Exterior {
+            return Ok((place, A));
+        }
+        let place = self.on_lines(of, at)?;
+        if place != Place::Exterior {
+            return Ok((place, L));
+        }
+        let is_point = self.points.has(key_of(vertex(of, at)?));
+        Ok(if is_point { (Place::Interior, P) } else { (Place::Exterior, NONE) })
+    }
+
+    /// The place of the end of one of this geometry's own lines, or nothing if a polygon covers it.
+    pub fn locate_line_end(&self, at: usize) -> Result<Option<Place>, Stop> {
+        let end = key_of(vertex(self.geom, at)?);
+        if self.in_areas(end, None)? != Place::Exterior {
+            return Ok(None);
+        }
+        Ok(Some(self.locate_line_node(end)))
+    }
+
+    /// The place of a vertex of one of this geometry's own polygons, or of a point where one of its edges meets
+    /// another geometry. `area` is the element with that edge, if it is known and not a line.
+    pub fn locate_node(&self, node: Key, area: Option<usize>) -> Result<Place, Stop> {
+        if self.is_area() {
+            return Ok(Place::Boundary);
+        }
+        let place = self.in_areas(node, area)?;
+        if place != Place::Exterior {
+            return Ok(place);
+        }
+        if !self.lines.is_empty() {
+            return Ok(self.locate_line_node(node));
+        }
+        // Only a hole outside its shell gets this far.
+        let is_point = self.points.has(node);
+        Ok(if is_point { Place::Interior } else { Place::Exterior })
+    }
+
+    /// Whether a node is inside a polygon of a collection, other than the one with its edge.
+    pub fn is_node_inside(&self, node: Key, area: Option<usize>) -> Result<bool, Stop> {
+        if self.is_area() {
+            return Ok(false);
+        }
+        Ok(self.in_areas(node, area)? == Place::Interior)
+    }
+
+    fn is_area(&self) -> bool {
+        matches!(self.geom.elems[0].kind, Kind::Polygon | Kind::MultiPolygon)
+    }
+
+    fn locate_line_node(&self, node: Key) -> Place {
+        if self.boundary.has(node) { Place::Boundary } else { Place::Interior }
+    }
+
+    fn on_lines(&self, of: &Geom, at: usize) -> Result<Place, Stop> {
+        if self.boundary.has(key_of(vertex(of, at)?)) {
+            return Ok(Place::Boundary);
+        }
+        let point = vertex(of, at)?;
+        for &line in &self.lines {
+            if self.on_line(item(&self.geom.elems, line)?.first_ring, point)? {
+                return Ok(Place::Interior);
+            }
+        }
+        Ok(Place::Exterior)
+    }
+
+    fn on_line(&self, ring: usize, point: Point) -> Result<bool, Stop> {
+        let (x, y) = coordinates_of(key_of(point));
+        if !item(&self.geom.rings, ring)?.envelope.holds(x, y) {
+            return Ok(false);
+        }
+        let (xs, ys) = coordinates(self.geom, ring)?;
+        let Some(strip) = self.strip(ring) else {
+            return if xs.is_empty() { Ok(false) } else { on_one(point, xs, ys, 0..xs.len() - 1) };
+        };
+        let mut found = false;
+        strip.find(&|near| near.holds(x, y), &mut |segments| -> Result<bool, Stop> {
+            found = on_one(point, xs, ys, segments)?;
+            Ok(!found)
+        })?;
+        Ok(found)
+    }
+
+    /// `on` is an element that has the point on its boundary, if one is known.
+    fn in_areas(&self, point: Key, on: Option<usize>) -> Result<Place, Stop> {
+        let (x, y) = coordinates_of(point);
+        let mut boundaries = 0_usize;
+        for &at in &self.areas {
+            let place = if on == Some(at) { Place::Boundary } else { self.in_area(at, x, y)? };
+            match place {
+                Place::Interior => return Ok(Place::Interior),
+                Place::Boundary => boundaries = boundaries.saturating_add(1),
+                Place::Exterior => {}
+            }
+        }
+        match boundaries {
+            0 => Ok(Place::Exterior),
+            1 => Ok(Place::Boundary),
+            // Polygons of a collection that touch here may cover all around the point.
+            _ => Ok(if is_covered(sections_at(self.geom, point)?)? { Place::Interior } else { Place::Boundary }),
+        }
+    }
+
+    /// The first polygon with the point in or on it decides.
+    fn in_area(&self, at: usize, x: f64, y: f64) -> Result<Place, Stop> {
+        let area = item(&self.geom.elems, at)?;
+        if area.kind == Kind::Polygon {
+            return self.in_polygon(at, x, y);
+        }
+        // All elements below a multipolygon are polygons.
+        if let Some(near) = self.members_at(x, y)? {
+            for &member in &near {
+                let place = self.in_polygon(member, x, y)?;
+                if place != Place::Exterior {
+                    return Ok(place);
+                }
+            }
+            return Ok(Place::Exterior);
+        }
+        for member in at.saturating_add(1)..area.end {
+            let place = self.in_polygon(member, x, y)?;
+            if place != Place::Exterior {
+                return Ok(place);
+            }
+        }
+        Ok(Place::Exterior)
+    }
+
+    pub fn in_polygon(&self, at: usize, x: f64, y: f64) -> Result<Place, Stop> {
+        let elem = item(&self.geom.elems, at)?;
+        if elem.is_empty {
+            return Ok(Place::Exterior);
+        }
+        let place = self.in_ring(elem.first_ring, x, y)?;
+        if place != Place::Interior {
+            return Ok(place);
+        }
+        for hole in 1..elem.rings {
+            match self.in_ring(elem.first_ring.saturating_add(hole), x, y)? {
+                Place::Interior => return Ok(Place::Exterior),
+                Place::Boundary => return Ok(Place::Boundary),
+                Place::Exterior => {}
+            }
+        }
+        Ok(Place::Interior)
+    }
+
+    fn in_ring(&self, ring: usize, x: f64, y: f64) -> Result<Place, Stop> {
+        if !item(&self.geom.rings, ring)?.envelope.holds(x, y) {
+            return Ok(Place::Exterior);
+        }
+        let point = Point::new(x, y);
+        let (xs, ys) = coordinates(self.geom, ring)?;
+        let Some(strip) = self.strip(ring) else {
+            let start = Place::Exterior;
+            return if xs.is_empty() { Ok(start) } else { after(start, point, xs, ys, 0..xs.len() - 1) };
+        };
+        let mut place = Place::Exterior;
+        strip.find(&|near| near.meets_ray(x, y), &mut |segments| -> Result<bool, Stop> {
+            place = after(place, point, xs, ys, segments)?;
+            Ok(place != Place::Boundary)
+        })?;
+        Ok(place)
+    }
+}
+
+fn members_of(geom: &Geom) -> Members {
+    let mut polygons = Vec::new();
+    let mut boxes = Vec::new();
+    for at in 0..geom.elems.len() {
+        let elem = geom.elems[at];
+        if elem.kind == Kind::Polygon && !elem.is_empty {
+            polygons.push(at);
+            boxes.push(elem.envelope);
+        }
+    }
+    Members { polygons, tree: Tree::new(&boxes, |envelope| *envelope) }
+}
+
+fn strips_of(geom: &Geom) -> Vec<Option<Strip>> {
+    let mut strips = Vec::new();
+    for ring in 0..geom.rings.len() {
+        let Ring { first, len, .. } = geom.rings[ring];
+        strips.push(Strip::new(&geom.xs[first..first + len], &geom.ys[first..first + len]));
+    }
+    strips
+}
+
+fn on_one(point: Point, xs: &[f64], ys: &[f64], segments: Range<usize>) -> Result<bool, Stop> {
+    if segments.end >= xs.len() || segments.end >= ys.len() {
+        return Err(Stop::Fault);
+    }
+    Ok(is_on_one(point, xs, ys, segments)?)
+}
+
+fn after(before: Place, point: Point, xs: &[f64], ys: &[f64], segments: Range<usize>) -> Result<Place, Stop> {
+    if segments.end >= xs.len() || segments.end >= ys.len() {
+        return Err(Stop::Fault);
+    }
+    Ok(place_after(before, point, xs, ys, segments)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geometry::geom::Builder;
+
+    /// A comb with teeth up to y = 2, which has enough vertices for an index.
+    const COMB: [(f64, f64); 12] = [
+        (0.0, 0.0), (9.0, 0.0), (9.0, 2.0), (8.0, 2.0), (7.0, 1.0), (6.0, 2.0),
+        (5.0, 2.0), (4.0, 1.0), (3.0, 2.0), (2.0, 2.0), (1.0, 1.0), (0.0, 0.0),
+    ];
+
+    #[partial]
+    fn comb(kind: Kind) -> Geom {
+        let mut to = Builder::new();
+        to.begin(kind);
+        to.ring();
+        for (x, y) in COMB {
+            to.vertex(x, y);
+        }
+        to.end();
+        match to.finish() {
+            Ok(geom) => geom,
+            Err(_) => panic!("this is a ring"),
+        }
+    }
+
+    #[partial]
+    #[test]
+    fn an_index_changes_nothing() {
+        use Place::{Boundary, Exterior, Interior};
+        let points = [(0.5, 0.25), (7.0, 1.0), (7.0, 1.5), (7.5, 1.5), (8.5, 2.0), (4.0, 0.5), (-1.0, 0.0), (9.5, 1.0)];
+        let in_area = [Interior, Boundary, Exterior, Boundary, Boundary, Interior, Exterior, Exterior];
+        let (area, line) = (comb(Kind::Polygon), comb(Kind::LinearRing));
+        for i in 0..8 {
+            let mut to = Builder::new();
+            to.begin(Kind::Point);
+            to.ring();
+            to.vertex(points[i].0, points[i].1);
+            to.end();
+            let Ok(point) = to.finish() else { panic!("this is a point") };
+            for at in [Locator::new(&area, false), Locator::prepared(&area)] {
+                let expected = (in_area[i], if in_area[i] == Exterior { NONE } else { A });
+                assert!(at.locate(&point, 0) == Ok(expected));
+            }
+            for at in [Locator::new(&line, false), Locator::prepared(&line)] {
+                let expected = if in_area[i] == Boundary { (Interior, L) } else { (Exterior, NONE) };
+                assert!(at.locate(&point, 0) == Ok(expected));
+            }
+            assert!(Locator::new(&area, false).locate(&point, 1) == Err(Stop::Fault));
+        }
+    }
+
+    /// The first two share a side, and the last one lies on the middle of it. So the order of the polygons decides there.
+    const SQUARES: [[(f64, f64); 5]; 3] = [
+        [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0), (0.0, 0.0)],
+        [(2.0, 0.0), (4.0, 0.0), (4.0, 2.0), (2.0, 2.0), (2.0, 0.0)],
+        [(1.0, 0.5), (3.0, 0.5), (3.0, 1.5), (1.0, 1.5), (1.0, 0.5)],
+    ];
+
+    #[partial]
+    #[test]
+    fn a_tree_of_members_changes_nothing() {
+        use Place::{Boundary, Exterior, Interior};
+        let mut to = Builder::new();
+        to.begin(Kind::MultiPolygon);
+        // An empty one has no box.
+        to.begin(Kind::Polygon);
+        to.end();
+        for square in SQUARES {
+            to.begin(Kind::Polygon);
+            to.ring();
+            for (x, y) in square {
+                to.vertex(x, y);
+            }
+            to.end();
+        }
+        to.end();
+        let Ok(squares) = to.finish() else { panic!("these are squares") };
+        let points = [(0.5, 0.25), (2.0, 1.0), (3.0, 1.0), (1.0, 1.0), (3.5, 1.0), (4.0, 1.0), (5.0, 1.0), (1.0, 3.0)];
+        let expected = [Interior, Boundary, Interior, Interior, Interior, Boundary, Exterior, Exterior];
+        for i in 0..8 {
+            let (x, y) = points[i];
+            for at in [Locator::new(&squares, false), Locator::prepared(&squares)] {
+                assert!(at.in_area(0, x, y) == Ok(expected[i]));
+            }
+        }
+    }
+}

@@ -1,0 +1,12 @@
+//! Validity and repair of geometries, with the results of GEOS 3.15.1: `GEOSisValid` and `GEOSMakeValid` with its
+//! default, the linework rule.
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod area;
+pub mod chains;
+pub mod error;
+pub mod graph;
+pub mod make;
+pub mod noding;
+pub mod valid;

@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.robust.crate.given use is_ccw-given, is_on_one-given, place_after-given
+from RattleGenerated.Prelude use ⊤, ◌<◌
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+
+abbrev pub is_ccw {𝓁} : is_ccw-given {𝓁, _}
+is_ccw = record {
+  loop-i = λ now. now.top < now.len;
+  loop-step = λ _. ⊤;
+}
+
+abbrev pub is_on_one {𝓁} : is_on_one-given {𝓁, _}
+is_on_one = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. now.args.segments.end - now.i;
+  loop-i-2 = λ now. (now.i-initial ≤ now.i) × (now.end ≤ now.args.segments.end);
+  loop-i-2-measure = λ now. now.end - now.i;
+}
+
+abbrev pub place_after {𝓁} : place_after-given {𝓁, _}
+place_after = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. now.args.segments.end - now.i;
+  loop-i-2 = λ now. (now.i-initial ≤ now.i) × (now.end ≤ now.args.segments.end);
+  loop-i-2-measure = λ now. now.end - now.i;
+}

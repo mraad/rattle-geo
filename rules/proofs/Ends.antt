@@ -1,0 +1,105 @@
+-- One step of `odd_ones`, for its loop invariant.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, eqb, false, inl, inr, length, not, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, take_next
+from Rattle.rules.specs use at, is_odd, is_sorted, is_strict
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or-append, get_or-append_right, get_or-take, length-append, length-take_of_le,
+    take, take-length
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Holds : (odd : List ℕ) (i : ℕ) (sorted : List ℕ) → Type 0
+Holds odd i sorted =
+    ((k : ℕ) → is_odd k odd ≡ is_odd k (take i sorted))
+    × (is_sorted sorted → is_strict odd)
+    × (is_sorted sorted → (j m : ℕ) → j < length odd → i ≤ m → m < length sorted → at odd j ≤ at sorted m)
+
+-- One more value turns the answer for that value only.
+pub is_odd_next : (k x : ℕ) (xs : List ℕ) → is_odd k (xs ++ [ x ]) ≡ cond (eqb k x) (not (is_odd k xs)) (is_odd k xs)
+is_odd_next k x [] = refl
+is_odd_next k x (y ∷ ys) = grind_qf (is_odd_next k x ys)
+
+pub value_at : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ Some x → at xs i ≡ x
+value_at xs i found = grind (get_elem?-eq-get_or xs 0 (at_bound xs i found))
+
+pub pushed : (odd : List ℕ) (i : ℕ) (sorted : List ℕ) (x : ℕ)
+    → Holds odd i sorted
+    → get_elem? sorted i ≡ Some x
+    → (0 < length odd → at odd (length odd - 1) ≢ x)
+    → Holds (odd ++ [ x ]) (i + 1) sorted
+pushed odd i sorted x (parity, once, below) found is_new = (one, two, three)
+  where
+    inside : i < length sorted
+    inside = at_bound sorted i found
+    is_x : at sorted i ≡ x
+    is_x = value_at sorted i found
+    long : length (odd ++ [ x ]) ≡ length odd + 1
+    long = length-append odd [ x ]
+    old : (j : ℕ) → j < length odd → at (odd ++ [ x ]) j ≡ at odd j
+    old j fits = get_or-append odd [ x ] 0 j fits
+    last : (j : ℕ) → j ≡ length odd → at (odd ++ [ x ]) j ≡ x
+    last j is_last = grind (get_or-append_right odd [ x ] 0 j)
+    one : (k : ℕ) → is_odd k (odd ++ [ x ]) ≡ is_odd k (take (i + 1) sorted)
+    one k = rw (take_next sorted i found, is_odd_next k x odd, is_odd_next k x (take i sorted), parity k) refl
+    at_most : is_sorted sorted → (j : ℕ) → j < length odd → at odd j ≤ x
+    at_most up j fits = omega (below up j i fits omega inside, is_x)
+    under : is_sorted sorted → (j : ℕ) → j < length odd → at odd j < x
+    under up j fits =
+        let cases : (j < length odd - 1) ⊎ (j ≡ length odd - 1) = omega in
+        elim cases [
+          inl before ↦ omega (once up j (length odd - 1) before omega, at_most up (length odd - 1) omega)
+          | inr same ↦
+            let apart : at odd j ≢ x = λ e. is_new omega (ap (at odd) (sym same) ∙ e) in
+            grind (at_most up j fits, apart)
+        ]
+    two : is_sorted sorted → is_strict (odd ++ [ x ])
+    two up j m less fits =
+        let cases : (m < length odd) ⊎ (m ≡ length odd) = omega long in
+        elim cases [
+          inl before ↦ omega (old j omega, old m before, once up j m less before)
+          | inr same ↦ omega (old j omega, last m same, under up j omega)
+        ]
+    three : is_sorted sorted
+        → (j m : ℕ) → j < length (odd ++ [ x ]) → i + 1 ≤ m → m < length sorted → at (odd ++ [ x ]) j ≤ at sorted m
+    three up j m fits later in_range =
+        let cases : (j < length odd) ⊎ (j ≡ length odd) = omega long in
+        elim cases [
+          inl before ↦ omega (old j before, below up j m before omega in_range)
+          | inr same ↦ omega (last j same, is_x, up i m omega in_range)
+        ]
+
+pub popped : (odd : List ℕ) (i : ℕ) (sorted : List ℕ) (x : ℕ)
+    → Holds odd i sorted
+    → get_elem? sorted i ≡ Some x
+    → get_elem? odd (length odd - 1) ≡ Some x
+    → Holds (take (length odd - 1) odd) (i + 1) sorted
+popped odd i sorted x (parity, once, below) found is_last = (one, two, three)
+  where
+    n : ℕ
+    n = length odd - 1
+    fits : n < length odd
+    fits = at_bound odd n is_last
+    whole : odd ≡ take n odd ++ [ x ]
+    whole =
+        let is_all : n + 1 ≡ length odd = omega fits in
+        sym (take-length odd) ∙ ap (λ m. take m odd) (sym is_all) ∙ take_next odd n is_last
+    size : length (take n odd) ≡ n
+    size = length-take_of_le n odd omega
+    old : (j : ℕ) → j < n → at (take n odd) j ≡ at odd j
+    old j less = get_or-take n odd j 0 less
+    one : (k : ℕ) → is_odd k (take n odd) ≡ is_odd k (take (i + 1) sorted)
+    one k =
+        let before : is_odd k (take n odd ++ [ x ]) ≡ is_odd k (take i sorted) = ap (is_odd k) (sym whole) ∙ parity k in
+        rw (take_next sorted i found, is_odd_next k x (take i sorted))
+          (grind_qf (before, is_odd_next k x (take n odd)))
+    two : is_sorted sorted → is_strict (take n odd)
+    two up j m less in_range =
+        let short : m < n = omega size in
+        omega (old j omega, old m short, once up j m less omega)
+    three : is_sorted sorted
+        → (j m : ℕ) → j < length (take n odd) → i + 1 ≤ m → m < length sorted → at (take n odd) j ≤ at sorted m
+    three up j m less later in_range =
+        let short : j < n = omega size in
+        omega (old j short, below up j m omega omega in_range)

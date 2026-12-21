@@ -1,0 +1,6 @@
+//! Finds where a point is in a geometry.
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod locator;
+pub mod reading;

@@ -1,0 +1,118 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use length, ⊤, ◌≡◌, ◌⊎◌
+use Rattle.index.crate.given as given
+from Rattle.index.crate.given use
+    sort-heap_sort-given, sort-partition-given, sort-sift-given, sort-sort-given, sort-split-given, strip-impl-Strip-new-given,
+    strip-impl-Strip-visit-given, strip-joined-given, tree-add_groups-given, tree-add_parents-given,
+    tree-impl-Tree-new-given, tree-impl-Tree-pairs-given
+
+abbrev pub sort-sort {𝓁} : (generics : _) → sort-sort-given {𝓁, _} generics
+sort-sort _ = record {
+  loop-i = λ now. length now.items.old ≡ length now.args.items.old;
+  loop-at = λ now. (length now.items.old ≡ length now.args.items.old) × (now.at ≤ now.i);
+  loop-at-measure = λ now. now.at;
+}
+
+abbrev pub sort-split {𝓁} : (generics : _) → sort-split-given {𝓁, _} generics
+sort-split _ = record {
+  loop-items = λ now. length now.items.old ≤ length now.args.items.old;
+  loop-items-measure = λ now. length now.items;
+}
+
+abbrev pub sort-split-size {𝓁} : given.sort-split-size-type {𝓁}
+sort-split-size _ _ _ _ len _ _ = len
+
+abbrev pub sort-heap_sort {𝓁} : (generics : _) → sort-heap_sort-given {𝓁, _} generics
+sort-heap_sort _ = record {
+  loop-top = λ now. (length now.items.old ≡ length now.args.items.old) × (now.top ≤ length now.items.old / 2);
+  loop-top-measure = λ now. now.top;
+  loop-end = λ now. (length now.items.old ≡ length now.args.items.old) × (now.end ≤ length now.items.old);
+  loop-end-measure = λ now. now.end;
+}
+
+abbrev pub sort-sift {𝓁} : (generics : _) → sort-sift-given {𝓁, _} generics
+sort-sift _ = record {
+  loop-at = λ now. (length now.items.old ≡ length now.args.items.old) × (now.at < length now.items.old);
+  loop-at-measure = λ now. length now.items - now.at;
+  loop-at-2 = λ now. (length now.items.old ≡ length now.args.items.old) × (now.at < length now.items.old);
+  loop-at-2-measure = λ now. now.at;
+}
+
+abbrev pub sort-partition {𝓁} : (generics : _) → sort-partition-given {𝓁, _} generics
+sort-partition _ = record {
+  loop-low = λ now.
+      (length now.items.old ≡ length now.args.items.old) × (1 ≤ now.low) × (now.low ≤ now.high)
+      × (now.high ≤ length now.items.old);
+  loop-low-measure = λ now. now.high;
+  loop-low-2 = λ now. (1 ≤ now.low) × (now.low ≤ length now.items.old);
+  loop-low-2-measure = λ now. length now.items - now.low;
+  loop-high = λ now. (now.high < length now.items.old) × (now.high ≤ now.high-initial);
+  loop-high-measure = λ now. now.high;
+}
+
+abbrev pub tree-impl-Tree-new {𝓁} : (generics : _) → tree-impl-Tree-new-given {𝓁, _} generics
+tree-impl-Tree-new _ = record {
+  loop-item = λ _. ⊤;
+  loop-nodes = λ now. (now.level ≤ length now.nodes) × (now.leaves ≤ length now.nodes);
+  loop-nodes-measure = λ now. length now.nodes - now.level;
+}
+
+abbrev pub tree-impl-Tree-pairs {𝓁} : (generics : _) → tree-impl-Tree-pairs-given {𝓁, _} generics
+tree-impl-Tree-pairs _ = record { loop-one = λ _. ⊤; }
+
+abbrev pub tree-impl-Tree-visit-size {𝓁} : given.tree-impl-Tree-visit-size-type {𝓁}
+tree-impl-Tree-visit-size _ _ _ _ at _ _ = at
+
+-- A level has fewer nodes than the one below it. The first slice has two nodes or more, which share a parent.
+abbrev pub tree-add_parents {𝓁} : tree-add_parents-given {𝓁, _}
+tree-add_parents = record {
+  loop-slices = λ now.
+      (1 ≤ now.slices) × (now.slices + now.level < now.end) × (now.slices * now.slices ≤ 4 * now.groups);
+  loop-slices-measure = λ now. now.groups - now.slices;
+  loop-start = λ now.
+      (now.level ≤ now.start) × (now.start ≤ now.end) × (now.end ≤ length now.nodes.old)
+      × (length now.nodes.old ≤ now.end + (now.start - now.level))
+      × (now.level < now.start
+         → (now.end < length now.nodes.old) × (length now.nodes.old < now.end + (now.start - now.level)));
+  loop-start-measure = λ now. now.end - now.start;
+}
+
+abbrev pub tree-add_groups {𝓁} : tree-add_groups-given {𝓁, _}
+tree-add_groups = record {
+  loop-first = λ now.
+      let before = length now.args.nodes.old in
+      (now.start ≤ now.first) × (now.first ≤ now.stop) × (before ≤ length now.nodes.old)
+      × (length now.nodes.old ≤ before + (now.first - now.start))
+      × (now.start < now.first
+         → (before < length now.nodes.old)
+           × ((now.first ≡ now.start + 1) × (now.first ≡ now.stop)
+              ⊎ length now.nodes.old < before + (now.first - now.start)));
+  loop-first-measure = λ now. now.stop - now.first;
+  loop-below = λ _. ⊤;
+}
+
+abbrev pub strip-impl-Strip-new {𝓁} : strip-impl-Strip-new-given {𝓁, _}
+strip-impl-Strip-new = record {
+  loop-first = λ now. now.first ≤ now.segments;
+  loop-first-measure = λ now. now.segments - now.first;
+  loop-level = λ _. ⊤;
+  loop-level-measure = λ now. length now.level;
+}
+
+abbrev pub strip-impl-Strip-visit {𝓁} : (generics : _) → strip-impl-Strip-visit-given {𝓁, _} generics
+strip-impl-Strip-visit _ = record { loop-at = λ now. now.at-iterator.end ≡ now.args.boxes.end; }
+
+abbrev pub strip-impl-Strip-visit-size {𝓁} : given.strip-impl-Strip-visit-size-type {𝓁}
+strip-impl-Strip-visit-size _ _ _ _ _ _ level _ _ _ = level
+
+abbrev pub strip-joined {𝓁} : strip-joined-given {𝓁, _}
+strip-joined = record {
+  loop-first = λ now.
+      (now.first ≤ length now.boxes.now) × (length now.all ≤ now.first)
+      × (0 < now.first → length now.all < now.first);
+  loop-first-measure = λ now. length now.boxes - now.first;
+  loop-at = λ _. ⊤;
+}

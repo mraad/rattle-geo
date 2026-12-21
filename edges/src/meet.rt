@@ -1,0 +1,720 @@
+//! Finds where the edges of two geometries meet, and records what passes through each such point.
+
+use crate::stop::{Stop, item};
+use geometry::envelope::Envelope;
+use geometry::geom::{Geom, Kind, Ring};
+use geometry::key::{Key, coordinates_of, key_of, point_of};
+use index::tree::Tree;
+use node::section::Section;
+use robust::{Meeting, Point, is_ccw, is_on_segment, may_meet, meeting, quarter};
+use std::marker::Unconditional;
+
+#[derive(Clone, Copy)]
+struct Line {
+    /// Its first point, and the one after its last.
+    first: usize,
+    end: usize,
+    element: usize,
+    ring: usize,
+    area: Option<usize>,
+    /// The box of its element.
+    envelope: Envelope,
+}
+
+/// The lines and rings of a geometry, without repeated points. Shells run clockwise, and holes
+/// counterclockwise, so that the inside is to the right.
+#[derive(Drop)]
+struct Edges {
+    is_b: bool,
+    points: Vec<Point>,
+    lines: Vec<Line>,
+}
+
+#[derive(Clone, Copy)]
+struct Segment {
+    line: usize,
+    /// Its first point.
+    at: usize,
+}
+
+impl Edges {
+    /// Leaves out what is away from a box, if there is one.
+    fn new(geom: &Geom, is_b: bool, near: Option<Envelope>) -> Result<Edges, Stop> {
+        let mut to = Edges { is_b, points: Vec::new(), lines: Vec::new() };
+        let is_wanted = |envelope: &Envelope| match near {
+            Some(near) => envelope.meets(&near),
+            None => true,
+        };
+        // The last multipolygon, and where it ends.
+        let (mut multi, mut multi_end) = (0, 0);
+        for element in 0..geom.elems.len() {
+            let elem = geom.elems[element];
+            let area = match elem.kind {
+                Kind::MultiPolygon => {
+                    (multi, multi_end) = (element, elem.end);
+                    continue;
+                }
+                Kind::Polygon => Some(if element < multi_end { multi } else { element }),
+                Kind::Line | Kind::LinearRing => None,
+                _ => continue,
+            };
+            if elem.is_empty || !is_wanted(&elem.envelope) {
+                continue;
+            }
+            for number in 0..elem.rings {
+                let ring = geom.rings[elem.first_ring + number];
+                if ring.len == 0 || !is_wanted(&ring.envelope) {
+                    continue;
+                }
+                let is_shell = if area.is_some() { Some(number == 0) } else { None };
+                let first = to.points.len();
+                let points = points_of(geom, elem.first_ring + number, is_shell)?;
+                to.points.extend_from_slice(&points);
+                let end = to.points.len();
+                to.lines.push(Line { first, end, element, ring: number, area, envelope: elem.envelope });
+            }
+        }
+        Ok(to)
+    }
+
+    /// A line, with its points in range.
+    #[inline]
+    fn line(&self, line: usize) -> Result<Line, Stop>
+        ensures { (it : _) → result ≡ Ok it → (it.first < it.end) × (it.end ≤ length self.now.points) }
+    {
+        let it = item(&self.lines, line)?;
+        if it.first < it.end && it.end <= self.points.len() { Ok(it) } else { Err(Stop::Fault) }
+    }
+
+    /// The line of a segment, with both points of the segment in range.
+    #[inline]
+    fn line_of(&self, segment: Segment) -> Result<Line, Stop>
+        ensures {
+            (it : _) → result ≡ Ok it
+            → (it.first ≤ segment.at) × (segment.at + 1 < it.end) × (it.end ≤ length self.now.points)
+        }
+    {
+        let it = self.line(segment.line)?;
+        if it.first <= segment.at && segment.at < it.end - 1 { Ok(it) } else { Err(Stop::Fault) }
+    }
+
+    /// Whether a point of a segment belongs to it, and not to the start of the next one.
+    fn owns(&self, segment: Segment, point: Point) -> Result<bool, Stop> {
+        let Line { first, end, .. } = self.line_of(segment)?;
+        let is_last = segment.at + 2 == end;
+        Ok(point.is_at(self.points[segment.at])
+            || !point.is_at(self.points[segment.at + 1])
+            || (is_last && !self.points[first].is_at(self.points[end - 1])))
+    }
+
+    fn section(&self, segment: Segment, node: Point) -> Result<Section, Stop> {
+        let Line { first, end, element, ring, area, .. } = self.line_of(segment)?;
+        let at = segment.at;
+        let is_closed = self.points[first].is_at(self.points[end - 1]);
+        let before = if !self.points[at].is_at(node) {
+            Some(key_of(self.points[at]))
+        } else if at > first {
+            Some(key_of(self.points[at - 1]))
+        } else if is_closed {
+            Some(key_of(self.points[end - 2]))
+        } else {
+            None
+        };
+        let after = if !self.points[at + 1].is_at(node) {
+            Some(key_of(self.points[at + 1]))
+        } else if at + 2 < end {
+            Some(key_of(self.points[at + 2]))
+        } else if is_closed {
+            Some(key_of(self.points[first + 1]))
+        } else {
+            None
+        };
+        Ok(Section {
+            node: key_of(node),
+            is_b: self.is_b,
+            is_area: area.is_some(),
+            element,
+            ring,
+            before,
+            after,
+            area,
+            is_at_vertex: node.is_at(self.points[at]) || node.is_at(self.points[at + 1]),
+        })
+    }
+}
+
+/// The points of a line, or of a ring whose inside gets to its right, without repeated ones.
+fn points_of(geom: &Geom, ring: usize, is_shell: Option<bool>) -> Result<Vec<Point>, Stop>
+    requires { ring < length geom.now.rings }
+{
+    let Ring { first, len, .. } = geom.rings[ring];
+    let (xs, ys) = (&geom.xs[first..first + len], &geom.ys[first..first + len]);
+    let mut points = Vec::new();
+    for i in 0..len {
+        if i == 0 || xs[i - 1] != xs[i] || ys[i - 1] != ys[i] {
+            points.push(Point::new(xs[i], ys[i]));
+        }
+    }
+    if let Some(is_shell) = is_shell {
+        if is_ccw(xs, ys)? == is_shell {
+            points.reverse();
+        }
+    }
+    Ok(points)
+}
+
+/// The sections of all polygons of a geometry at a point, as if they were one polygon.
+pub fn sections_at(geom: &Geom, node: Key) -> Result<Vec<Section>, Stop> {
+    let at = point_of(node);
+    let here = Envelope::of_ends(at, at);
+    let mut all = Vec::new();
+    for element in 0..geom.elems.len() {
+        let elem = geom.elems[element];
+        if elem.kind != Kind::Polygon || elem.is_empty {
+            continue;
+        }
+        for number in 0..elem.rings {
+            // If a coordinate isn't finite, a ring far away can give an error, as in GEOS.
+            if geom.is_finite && !geom.rings[elem.first_ring + number].envelope.meets(&here) {
+                continue;
+            }
+            let points = points_of(geom, elem.first_ring + number, Some(number == 0))?;
+            for i in 1..points.len() {
+                let (from, to) = (points[i - 1], points[i]);
+                let before = if at.is_at(to) {
+                    continue;
+                } else if at.is_at(from) {
+                    points[if i > 1 { i - 2 } else { points.len() - 2 }]
+                } else if is_on_segment(at, from, to)? {
+                    from
+                } else {
+                    continue;
+                };
+                all.push(Section {
+                    node,
+                    is_b: false,
+                    is_area: true,
+                    element: 0,
+                    ring: 0,
+                    before: Some(key_of(before)),
+                    after: Some(key_of(to)),
+                    area: None,
+                    is_at_vertex: false,
+                });
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Edges with a tree of their runs.
+#[derive(Drop)]
+pub struct Indexed {
+    edges: Edges,
+    runs: Vec<Run>,
+    tree: Tree,
+}
+
+impl Indexed {
+    /// All edges of a geometry, which has to be finite.
+    pub fn new(geom: &Geom) -> Result<Indexed, Stop> {
+        Indexed::of(Edges::new(geom, false, None)?, None)
+    }
+
+    fn of(edges: Edges, near: Option<Envelope>) -> Result<Indexed, Stop> {
+        let mut runs = Vec::new();
+        add_runs(&edges, near, &mut runs)?;
+        let tree = Tree::new(&runs, |run| run.envelope);
+        Ok(Indexed { edges, runs, tree })
+    }
+
+    /// Whether a run is near a box, and so is its element. Without a box, each one is.
+    fn is_near(&self, run: &Run, near: Option<Envelope>) -> Result<bool, Stop> {
+        match near {
+            Some(near) => Ok(run.envelope.meets(&near) && self.edges.line(run.line)?.envelope.meets(&near)),
+            None => Ok(true),
+        }
+    }
+
+    /// Adds the segments that have one of these points in their box.
+    fn add_holders(&self, points: &[Key], to: &mut Vec<Place>) -> Result<(), Stop> {
+        for &point in points {
+            let (x, y) = coordinates_of(point);
+            let here = [point_of(point), point_of(point)];
+            self.tree.near(&Envelope::of_point(x, y), &mut |run| -> Result<bool, Stop> {
+                let Run { first, last, .. } = item(&self.runs, run)?;
+                overlaps(&self.edges.points, (first, last), &here, (0, 1), &mut |at, _| {
+                    to.push(Place { run, at });
+                    Ok(())
+                })?;
+                Ok(true)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Where some segments meet other edges of the same geometry. With a box, only edges near it count.
+    fn own(&self, all: Vec<Place>, near: Option<Envelope>) -> Result<Own, Stop> {
+        let of = self.sorted(all, near)?;
+        let edges = &self.edges;
+        let mut own = Own { sections: Vec::new(), doubtful: Vec::new() };
+        for &one in &of {
+            let s = Segment { line: item(&self.runs, one.run)?.line, at: one.at };
+            edges.line_of(s)?;
+            let envelope = Envelope::of_ends(item(&edges.points, s.at)?, item(&edges.points, s.at.saturating_add(1))?);
+            self.tree.near(&envelope, &mut |run| -> Result<bool, Stop> {
+                let other = item(&self.runs, run)?;
+                if run == one.run || !self.is_near(&other, near)? {
+                    return Ok(true);
+                }
+                let (p, ends) = (&edges.points, (s.at, s.at.saturating_add(1)));
+                overlaps(p, ends, p, (other.first, other.last), &mut |_, to| {
+                    let place = Place { run, at: to };
+                    if place.is_before(one) && has(&of, place) {
+                        return Ok(());
+                    }
+                    own.add(edges, s, Segment { line: other.line, at: to })
+                })?;
+                Ok(true)
+            })?;
+        }
+        own.doubtful.sort_unstable();
+        Ok(own)
+    }
+
+    /// The places near a box in order, each of them once.
+    fn sorted(&self, mut all: Vec<Place>, near: Option<Envelope>) -> Result<Vec<Place>, Stop> {
+        all.sort_unstable_by_key(|place| (place.run, place.at));
+        let mut of: Vec<Place> = Vec::new();
+        for &place in &all {
+            let is_new = match of.last() {
+                Some(last) => last.is_before(place),
+                None => true,
+            };
+            if is_new && self.is_near(&item(&self.runs, place.run)?, near)? {
+                of.push(place);
+            }
+        }
+        Ok(of)
+    }
+}
+
+/// A segment of a run.
+#[derive(Clone, Copy)]
+struct Place {
+    run: usize,
+    at: usize,
+}
+
+impl Place {
+    fn is_before(self, other: Place) -> bool {
+        self.run < other.run || (self.run == other.run && self.at < other.at)
+    }
+}
+
+/// Whether places in order have this one.
+fn has(places: &[Place], place: Place) -> bool {
+    let (mut low, mut high) = (0, places.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if places[middle].is_before(place) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low < places.len() && !place.is_before(places[low])
+}
+
+/// Where a geometry meets itself.
+#[derive(Drop)]
+struct Own {
+    sections: Vec<Section>,
+    /// The points that depend on which of two segments comes first, in order.
+    doubtful: Vec<Key>,
+}
+
+impl Own {
+    fn add(&mut self, edges: &Edges, s: Segment, t: Segment) -> Result<(), Stop> {
+        let (found, reverse) = (shared(edges, s, t)?, shared(edges, t, s)?);
+        if found != reverse {
+            for node in [found[0], found[1], reverse[0], reverse[1]] {
+                if let Some(node) = node {
+                    self.doubtful.push(node);
+                }
+            }
+        }
+        for node in found {
+            if let Some(node) = node {
+                self.sections.push(edges.section(s, point_of(node))?);
+                self.sections.push(edges.section(t, point_of(node))?);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_doubtful_at(&self, points: &[Key]) -> bool {
+        for point in points {
+            if self.doubtful.binary_search(point).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Adds its points to these.
+    fn points(&self, to: &mut Vec<Key>) {
+        for section in &self.sections {
+            to.push(section.node);
+        }
+        to.extend_from_slice(&self.doubtful);
+    }
+}
+
+/// The points that two segments of one geometry share, in order.
+fn shared(edges: &Edges, s: Segment, t: Segment) -> Result<[Option<Key>; 2], Stop> {
+    Ok(match nodes(edges, s, edges, t)? {
+        [Some(one), Some(other)] => {
+            let (one, other) = (key_of(one), key_of(other));
+            if one <= other { [Some(one), Some(other)] } else { [Some(other), Some(one)] }
+        }
+        [Some(one), None] | [None, Some(one)] => [None, Some(key_of(one))],
+        [None, None] => [None, None],
+    })
+}
+
+/// The sections at all points where A meets B, sorted by point. `found` gets the two sections of each pair of
+/// segments that meet, and says if that settles the answer. Then the sections don't matter any more.
+///
+/// `with_own` adds those of other edges through these points. `prepared` is the index of A, if there is one.
+pub fn sections(
+    a: &Geom,
+    prepared: Option<&Indexed>,
+    b: &Geom,
+    with_own: bool,
+    found: &mut (impl FnMut(&Section, &Section) -> Result<bool, Stop> + Unconditional),
+) -> Result<Vec<Section>, Stop> {
+    let (box_a, box_b) = (a.elems[0].envelope, b.elems[0].envelope);
+    if !box_a.meets(&box_b) {
+        return Ok(Vec::new());
+    }
+    let near = box_a.shared(&box_b);
+    if !a.is_finite || !b.is_finite {
+        return sections_in_order(a, b, near, with_own, found);
+    }
+    // Without errors, the order of the pairs of A and B doesn't matter.
+    let edges_b = Edges::new(b, true, Some(near))?;
+    let settled = match prepared {
+        Some(of_a) => sections_of(of_a, near, edges_b, with_own, found)?,
+        None => sections_of(&Indexed::of(Edges::new(a, false, Some(near))?, Some(near))?, near, edges_b, with_own, found)?,
+    };
+    match settled {
+        Some(all) => Ok(all),
+        None => sections_in_order(a, b, near, with_own, found),
+    }
+}
+
+/// None if the order of the pairs matters after all.
+fn sections_of(
+    of_a: &Indexed,
+    near: Envelope,
+    edges_b: Edges,
+    with_own: bool,
+    found: &mut (impl FnMut(&Section, &Section) -> Result<bool, Stop> + Unconditional),
+) -> Result<Option<Vec<Section>>, Stop> {
+    let mut runs_b = Vec::new();
+    add_runs(&edges_b, Some(near), &mut runs_b)?;
+    let mut all = Vec::new();
+    let (mut close_a, mut close_b) = (Vec::new(), Vec::new());
+    let mut is_done = false;
+    for j in 0..runs_b.len() {
+        let run = runs_b[j];
+        of_a.tree.near(&run.envelope, &mut |i| -> Result<bool, Stop> {
+            let one = item(&of_a.runs, i)?;
+            if of_a.is_near(&one, Some(near))? {
+                let mut add = |at_a, at_b| {
+                    if with_own {
+                        close_a.push(Place { run: i, at: at_a });
+                        close_b.push(Place { run: j, at: at_b });
+                    }
+                };
+                is_done = compare(&of_a.edges, &one, &edges_b, &run, &mut add, &mut all, found)?;
+            }
+            Ok(!is_done)
+        })?;
+        if is_done {
+            return Ok(Some(all));
+        }
+    }
+    // Other edges only matter where both A and B have one. Such a point can come from A and B each meeting itself,
+    // with no pair of A and B, since rounding moves points. But it is always in the box of one of the segments that
+    // it comes from. So either it is a point of `all`, or a segment of A and one of B have boxes that meet.
+    if !close_a.is_empty() {
+        let tree = Tree::new(&runs_b, |run| run.envelope);
+        let of_b = Indexed { edges: edges_b, runs: runs_b, tree };
+        let mut points: Vec<Key> = Vec::new();
+        for section in &all {
+            points.push(section.node);
+        }
+        points.sort_unstable();
+        points.dedup();
+        of_a.add_holders(&points, &mut close_a)?;
+        of_b.add_holders(&points, &mut close_b)?;
+        let (own_a, own_b) = (of_a.own(close_a, Some(near))?, of_b.own(close_b, None)?);
+        if !own_a.doubtful.is_empty() || !own_b.doubtful.is_empty() {
+            let mut of_a = points.clone();
+            own_a.points(&mut of_a);
+            own_b.points(&mut points);
+            if own_a.is_doubtful_at(&points) || own_b.is_doubtful_at(&of_a) {
+                return Ok(None);
+            }
+        }
+        all.extend_from_slice(&own_a.sections);
+        all.extend_from_slice(&own_b.sections);
+    }
+    all.sort_by_key(|section| section.node);
+    Ok(Some(all))
+}
+
+/// The same, in the order of GEOS. That is slower, but the order can decide between an answer and an error, and
+/// also which points two segments share if products overflow or underflow: then all segments nearby look as if
+/// they were on one line.
+fn sections_in_order(
+    a: &Geom,
+    b: &Geom,
+    near: Envelope,
+    with_own: bool,
+    found: &mut (impl FnMut(&Section, &Section) -> Result<bool, Stop> + Unconditional),
+) -> Result<Vec<Section>, Stop> {
+    let (edges_a, edges_b) = (Edges::new(a, false, Some(near))?, Edges::new(b, true, Some(near))?);
+    let mut runs = Vec::new();
+    add_runs(&edges_a, Some(near), &mut runs)?;
+    let first_of_b = runs.len();
+    add_runs(&edges_b, Some(near), &mut runs)?;
+
+    let mut all = Vec::new();
+    let mut is_done = false;
+    let mut pair = |one: &Run, other: &Run| -> Result<bool, Stop> {
+        let of_one = if one.is_b { &edges_b } else { &edges_a };
+        let of_other = if other.is_b { &edges_b } else { &edges_a };
+        is_done |= compare(of_one, one, of_other, other, &mut |_, _| {}, &mut all, found)?;
+        Ok(!is_done)
+    };
+    if with_own {
+        Tree::new(&runs, |run| run.envelope).pairs(&mut |i, j| pair(&item(&runs, j)?, &item(&runs, i)?))?;
+    } else {
+        let (runs_a, runs_b) = runs.split_at(first_of_b);
+        let tree = Tree::new(runs_a, |run| run.envelope);
+        for run in runs_b {
+            tree.near(&run.envelope, &mut |i| pair(run, &item(runs_a, i)?))?;
+        }
+    }
+    // Keeps the order at each point.
+    all.sort_by_key(|section| section.node);
+    Ok(all)
+}
+
+/// Adds the sections where two runs meet, and returns whether the answer is settled. `near` gets the segments of each
+/// pair whose boxes meet.
+fn compare(
+    of_one: &Edges,
+    one: &Run,
+    of_other: &Edges,
+    other: &Run,
+    near: &mut (impl FnMut(usize, usize) + Unconditional),
+    all: &mut Vec<Section>,
+    found: &mut (impl FnMut(&Section, &Section) -> Result<bool, Stop> + Unconditional),
+) -> Result<bool, Stop> {
+    let mut is_done = false;
+    let (p, q) = (&of_one.points, &of_other.points);
+    overlaps(p, (one.first, one.last), q, (other.first, other.last), &mut |i, j| {
+        near(i, j);
+        let (s, t) = (Segment { line: one.line, at: i }, Segment { line: other.line, at: j });
+        let (p, s, q, t) = if one.is_b { (of_other, t, of_one, s) } else { (of_one, s, of_other, t) };
+        for node in nodes(p, s, q, t)? {
+            if let Some(node) = node {
+                let (first, second) = (p.section(s, node)?, q.section(t, node)?);
+                if first.is_b != second.is_b {
+                    is_done = found(&first, &second)?;
+                }
+                all.push(first);
+                all.push(second);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(is_done)
+}
+
+/// Segments in a row that point to the same quarter, so that they can't cross each other.
+#[derive(Clone, Copy)]
+struct Run {
+    is_b: bool,
+    line: usize,
+    first: usize,
+    last: usize,
+    envelope: Envelope,
+}
+
+/// Finds the pairs of segments of two runs that may meet.
+fn overlaps(
+    p: &[Point],
+    (first, last): (usize, usize),
+    q: &[Point],
+    (other_first, other_last): (usize, usize),
+    act: &mut (impl FnMut(usize, usize) -> Result<(), Stop> + Unconditional),
+) -> Result<(), Stop> {
+    if first > last || last >= p.len() || other_first > other_last || other_last >= q.len() {
+        return Err(Stop::Fault);
+    }
+    halve(p, first, last, q, other_first, other_last, act)
+}
+
+/// Halves both, again and again.
+fn halve(
+    p: &[Point],
+    first: usize,
+    last: usize,
+    q: &[Point],
+    other_first: usize,
+    other_last: usize,
+    act: &mut (impl FnMut(usize, usize) -> Result<(), Stop> + Unconditional),
+) -> Result<(), Stop>
+    requires { (first ≤ last) × (last < length p.now) }
+    requires other { (other_first ≤ other_last) × (other_last < length q.now) }
+{
+    if !may_meet(p[first], p[last], q[other_first], q[other_last]) {
+        return Ok(());
+    }
+    if last - first == 1 && other_last - other_first == 1 {
+        return act(first, other_first);
+    }
+    let (middle, other_middle) = (first + (last - first) / 2, other_first + (other_last - other_first) / 2);
+    for half in 0..2 {
+        let (from, to) = if half == 0 { (first, middle) } else { (middle, last) };
+        for other_half in 0..2 {
+            let (other_from, other_to) =
+                if other_half == 0 { (other_first, other_middle) } else { (other_middle, other_last) };
+            if from < to && other_from < other_to {
+                halve(p, from, to, q, other_from, other_to, act)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// With a hole outside its shell, leaving out runs by their box can lose a node in GEOS.
+fn add_runs(edges: &Edges, near: Option<Envelope>, to: &mut Vec<Run>) -> Result<(), Stop>
+    ensures { length to.old ≤ length to.new }
+{
+    for line in 0..edges.lines.len() {
+        let Line { first: start, end, .. } = edges.line(line)?;
+        let points = &edges.points[start..end];
+        let mut first = 0;
+        loop {
+            let last = end_of_run(points, first);
+            let envelope = Envelope::of_ends(points[first], points[last]);
+            let is_wanted = match near {
+                Some(near) => envelope.meets(&near),
+                None => true,
+            };
+            if is_wanted {
+                to.push(Run { is_b: edges.is_b, line, first: start + first, last: start + last, envelope });
+            }
+            first = last;
+            if first + 1 >= points.len() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where the run ends that starts here.
+fn end_of_run(points: &[Point], first: usize) -> usize
+    requires { first < length points.now }
+    ensures { (first ≤ result) × (result < length points.now) × (first + 1 < length points.now → first < result) }
+{
+    // A line of one point is a run without segments, which still takes a place in the tree of GEOS.
+    if first + 1 == points.len() {
+        return first;
+    }
+    let mut last = first + 1;
+    let wanted = quarter(points[first], points[last]);
+    while last + 1 < points.len() && quarter(points[last], points[last + 1]) == wanted {
+        last += 1;
+    }
+    last
+}
+
+/// The points that two segments share.
+fn nodes(a: &Edges, s: Segment, b: &Edges, t: Segment) -> Result<[Option<Point>; 2], Stop> {
+    a.line_of(s)?;
+    b.line_of(t)?;
+    let found = meeting(a.points[s.at], a.points[s.at + 1], b.points[t.at], b.points[t.at + 1])?;
+    let (one, other) = match found {
+        Meeting::Apart => return Ok([None, None]),
+        Meeting::Proper(point) => return Ok([Some(point), None]),
+        Meeting::Touch(point) => (point, None),
+        Meeting::Overlap(one, other) => (one, Some(other)),
+    };
+    let one = if a.owns(s, one)? && b.owns(t, one)? { Some(one) } else { None };
+    let other = match other {
+        Some(other) if a.owns(s, other)? && b.owns(t, other)? => Some(other),
+        _ => None,
+    };
+    Ok([one, other])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geometry::geom::Builder;
+
+    #[partial]
+    fn line(points: &[(f64, f64)]) -> Geom {
+        let mut to = Builder::new();
+        to.begin(Kind::Line);
+        to.ring();
+        for &(x, y) in points {
+            to.vertex(x, y);
+        }
+        to.end();
+        match to.finish() {
+            Ok(geom) => geom,
+            Err(_) => panic!("this is a line"),
+        }
+    }
+
+    /// Two lines cross in one point. A also passes there once more, which only counts with its own edges.
+    #[partial]
+    #[test]
+    fn own_edges_count_if_wanted() {
+        let a = line(&[(-2.0, 0.0), (2.0, 0.0), (2.0, 2.0), (-2.0, -2.0)]);
+        let b = line(&[(0.0, -3.0), (0.0, 3.0)]);
+        for (with_own, expected) in [(false, 4_usize), (true, 6)] {
+            let mut pairs = 0_usize;
+            let all = sections(&a, None, &b, with_own, &mut |of_a, of_b| {
+                pairs = pairs.wrapping_add(1);
+                Ok(of_a.is_b || !of_b.is_b)
+            });
+            let Ok(all) = all else { panic!("this is finite") };
+            assert!(pairs == 2 && all.len() == expected);
+            for section in &all {
+                assert!(section.node == key_of(Point::new(0.0, 0.0)));
+            }
+        }
+    }
+
+    #[partial]
+    #[test]
+    fn finds_places_in_order() {
+        let places = [Place { run: 1, at: 4 }, Place { run: 1, at: 6 }, Place { run: 3, at: 0 }];
+        for place in places {
+            assert!(has(&places, place));
+        }
+        for (run, at) in [(0, 9), (1, 5), (2, 0), (3, 1)] {
+            assert!(!has(&places, Place { run, at }));
+        }
+    }
+}

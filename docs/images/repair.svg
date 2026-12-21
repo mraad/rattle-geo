@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 235" width="600" height="235" role="img" font-family="Helvetica, Arial, sans-serif" text-anchor="middle">
+<title>A polygon before and after the repair</title>
+<defs><marker id="h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#334155"/></marker></defs>
+<rect width="600" height="235" fill="#ffffff"/>
+<text x="148" y="22" font-size="14" font-weight="bold" fill="#0f172a">Before: not valid</text>
+<text x="448" y="22" font-size="14" font-weight="bold" fill="#0f172a">After: valid</text>
+<polygon points="40,190 184,190 184,46 40,46" fill="#93c5fd" fill-opacity="0.6" stroke="#1d4ed8" stroke-width="2"/><polygon points="112,154 256,154 256,82 112,82" fill="#ffffff" stroke="#c2410c" stroke-width="2" stroke-dasharray="6 4"/><path d="M184 82 V154" stroke="#1d4ed8" stroke-width="2"/><polygon points="340,190 484,190 484,154 412,154 412,82 484,82 484,46 340,46" fill="#93c5fd" fill-opacity="0.6" stroke="#1d4ed8" stroke-width="2"/><polygon points="484,154 556,154 556,82 484,82" fill="#93c5fd" fill-opacity="0.6" stroke="#1d4ed8" stroke-width="2"/><circle cx="220" cy="118" r="4" fill="#0f172a"/><text x="220" y="108" font-size="12" font-weight="normal" fill="#0f172a">(5, 2)</text>
+<circle cx="520" cy="118" r="4" fill="#0f172a"/><text x="520" y="108" font-size="12" font-weight="normal" fill="#0f172a">(5, 2)</text>
+<text x="148" y="218" font-size="12" font-weight="normal" fill="#475569">The hole (dashed) goes out of the shell.</text>
+<text x="448" y="218" font-size="12" font-weight="normal" fill="#475569">Two polygons. The point is in one of them.</text>
+
+</svg>

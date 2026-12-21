@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, List, [], cond, ℕ, ◌+◌, ◌∷◌
+
+abbrev pub count : List Bool → ℕ
+count [] = 0
+count (mark ∷ rest) = cond mark (1 + count rest) (count rest)

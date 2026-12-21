@@ -1,0 +1,6 @@
+//! OGC spatial predicates on 2D geometries, with the results of GEOS 3.15.1.
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod engine;
+mod rectangle;

@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use length
+use Rattle.edges.crate.given as given
+from Rattle.edges.crate.given use meet-add_runs-given, meet-end_of_run-given, meet-has-given
+
+abbrev pub meet-add_runs {𝓁} : meet-add_runs-given {𝓁, _}
+meet-add_runs = record {
+  loop-line = λ now. length now.args.to.old ≤ length now.to.old;
+  loop-first = λ now. (length now.args.to.old ≤ length now.to.old) × (now.first < length now.points.now);
+  loop-first-measure = λ now. length now.points - now.first;
+}
+
+abbrev pub meet-has {𝓁} : meet-has-given {𝓁, _}
+meet-has = record {
+  loop-low = λ now. (now.low ≤ now.high) × (now.high ≤ length now.places.now);
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub meet-end_of_run {𝓁} : meet-end_of_run-given {𝓁, _}
+meet-end_of_run = record {
+  loop-last = λ now. (now.args.first < now.last) × (now.last < length now.points.now);
+  loop-last-measure = λ now. length now.points - now.last;
+}
+
+abbrev pub meet-halve-size {𝓁} : given.meet-halve-size-type {𝓁}
+meet-halve-size _ _ _ first last _ other_first other_last _ = (last - first) + (other_last - other_first)

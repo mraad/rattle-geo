@@ -1,0 +1,41 @@
+//! Points as numbers.
+
+use core::cmp::Ordering;
+use robust::{Point, Real};
+
+/// A point as a number. If no coordinate is NaN, keys are equal if the points are, and their order is the one
+/// by x, then by y.
+pub type Key = u128;
+
+const SIGN: u64 = 0x8000_0000_0000_0000;
+const LOW: u128 = 0xFFFF_FFFF_FFFF_FFFF;
+
+fn part_of(v: Real) -> u128 {
+    // Makes one zero of the two.
+    let bits = (v + Real::new(0.0)).to_bits();
+    (if bits & SIGN == 0 { bits | SIGN } else { !bits }) as u128
+}
+
+fn coordinate_of(bits: u64) -> f64 {
+    f64::from_bits(if bits & SIGN == 0 { !bits } else { bits & !SIGN })
+}
+
+pub fn key_of(point: Point) -> Key {
+    part_of(point.x) << 64 | part_of(point.y)
+}
+
+pub fn coordinates_of(key: Key) -> (f64, f64) {
+    (coordinate_of((key >> 64 & LOW) as u64), coordinate_of((key & LOW) as u64))
+}
+
+pub fn point_of(key: Key) -> Point {
+    let (x, y) = coordinates_of(key);
+    Point::new(x, y)
+}
+
+/// By x, then by y. As in GEOS, a NaN is equal to any number.
+pub fn compare_points(a: Key, b: Key) -> Ordering {
+    let ((ax, ay), (bx, by)) = (coordinates_of(a), coordinates_of(b));
+    let by_x = ax.partial_cmp(&bx).unwrap_or(Ordering::Equal);
+    by_x.then(ay.partial_cmp(&by).unwrap_or(Ordering::Equal))
+}

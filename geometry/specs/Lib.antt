@@ -1,0 +1,14 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, length, ◌≡◌
+from Rattle.geometry.types use geom-Elem, geom-Ring
+from native.List use get_elem?
+
+-- Each ring has its vertices among the first `vertices`.
+abbrev pub RingsFit : List geom-Ring → ℕ → Type 0
+RingsFit rings vertices = (i : ℕ) (ring : geom-Ring) → get_elem? rings i ≡ Some ring → ring.first + ring.len ≤ vertices
+
+-- Each element ends after it starts, and its rings are among the first `rings`.
+abbrev pub ElemsFit : List geom-Elem → ℕ → Type 0
+ElemsFit elems rings =
+    (i : ℕ) (elem : geom-Elem) → get_elem? elems i ≡ Some elem
+    → (i < elem.end) × (elem.end ≤ length elems) × (elem.first_ring + elem.rings ≤ rings)

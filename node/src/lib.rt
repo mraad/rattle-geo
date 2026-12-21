@@ -1,0 +1,6 @@
+//! What passes through a point where two geometries meet, and what that says about the places around it.
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod around;
+pub mod section;

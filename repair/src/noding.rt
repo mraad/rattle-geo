@@ -1,0 +1,274 @@
+//! Cuts lines where they meet, as GEOS's OverlayNG does without a precision model: an `MCIndexNoder` with an
+//! `IntersectionAdder`, the split of each line at its nodes by `SegmentNodeList`, and then the check of a
+//! `ValidatingNoder`. If that check finds two pieces that still cross, GEOS goes on to snap them, which this
+//! library doesn't: it returns `Unsettled`.
+
+use crate::chains::{Line, line_at, pairs};
+use crate::error::{Error, item};
+use core::cmp::Ordering;
+use index::sort::sort;
+use robust::{Meeting, Point, Real, meeting};
+
+/// A point where a line is cut, on the segment that starts at `segment`.
+#[derive(Clone, Copy)]
+struct Node {
+    line: usize,
+    segment: usize,
+    point: Point,
+    /// Whether it differs from the first point of its segment.
+    is_interior: bool,
+    /// Of its segment, as GEOS's `Octant`.
+    octant: u8,
+}
+
+fn order(a: Real, b: Real) -> Ordering {
+    if a < b {
+        Ordering::Less
+    } else if a > b {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// Which eighth of the plane a segment points to, as GEOS's `SegmentString::safeOctant`.
+fn octant(from: Point, to: Point) -> u8 {
+    if from.is_at(to) {
+        return 0;
+    }
+    let zero = Real::new(0.0);
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let (adx, ady) = (if dx < zero { zero - dx } else { dx }, if dy < zero { zero - dy } else { dy });
+    match (dx >= zero, dy >= zero, adx >= ady) {
+        (true, true, true) => 0,
+        (true, true, false) => 1,
+        (false, true, false) => 2,
+        (false, true, true) => 3,
+        (false, false, true) => 4,
+        (false, false, false) => 5,
+        (true, false, false) => 6,
+        (true, false, true) => 7,
+    }
+}
+
+/// The order of two points along a segment of this octant, as GEOS's `SegmentPointComparator`.
+fn along(octant: u8, p: Point, q: Point) -> Ordering {
+    let (x, y) = (order(p.x, q.x), order(p.y, q.y));
+    let (first, second) = match octant {
+        0 => (x, y),
+        1 => (y, x),
+        2 => (y, x.reverse()),
+        3 => (x.reverse(), y),
+        4 => (x.reverse(), y.reverse()),
+        5 => (y.reverse(), x.reverse()),
+        6 => (y.reverse(), x),
+        _ => (x, y.reverse()),
+    };
+    first.then(second)
+}
+
+/// As GEOS's `SegmentNode::compareTo`, with the line first.
+fn compare(a: &Node, b: &Node) -> Ordering {
+    if a.line != b.line {
+        return if a.line < b.line { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.segment != b.segment {
+        return if a.segment < b.segment { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.point.is_at(b.point) {
+        return Ordering::Equal;
+    }
+    // The first point of the segment comes first.
+    if !a.is_interior {
+        return Ordering::Less;
+    }
+    if !b.is_interior {
+        return Ordering::Greater;
+    }
+    along(a.octant, a.point, b.point)
+}
+
+/// A node on a segment of a line. If it is the end of the segment, it goes to the start of the next one.
+fn node_on(points: &[Point], lines: &[Line], line: usize, segment: usize, point: Point) -> Result<Node, Error> {
+    let Line { first, end } = line_at(lines, points, line)?;
+    if segment < first || segment >= end - 1 {
+        return Err(Error::Fault);
+    }
+    let at = if point.is_at(points[segment + 1]) { segment + 1 } else { segment };
+    let octant = if at + 1 < end { octant(points[at], points[at + 1]) } else { 0 };
+    Ok(Node { line, segment: at, point, is_interior: !point.is_at(points[at]), octant })
+}
+
+/// Sorts nodes, and keeps one of those that are equal.
+fn sort_nodes(nodes: &mut Vec<Node>) {
+    sort(nodes, &mut |a: &Node, b: &Node| compare(a, b) == Ordering::Less);
+    nodes.dedup_by(|a, b| compare(a, b) == Ordering::Equal);
+}
+
+/// The lines cut where they meet, as GEOS's noded substrings, in the order of the lines.
+pub fn node(points: &[Point], lines: &[Line]) -> Result<(Vec<Point>, Vec<Line>), Error> {
+    let mut nodes = Vec::new();
+    pairs(points, lines, &mut |i, s, j, t| {
+        if i == j && s == t {
+            return Ok(true);
+        }
+        let (a, b) = (line_at(lines, points, i)?, line_at(lines, points, j)?);
+        if s < a.first || s >= a.end - 1 || t < b.first || t >= b.end - 1 {
+            return Err(Error::Fault);
+        }
+        let (found, count) = match meeting(points[s], points[s + 1], points[t], points[t + 1])? {
+            Meeting::Apart => return Ok(true),
+            Meeting::Touch(p) | Meeting::Proper(p) => ([p, p], 1),
+            Meeting::Overlap(p, q) => ([p, q], 2),
+        };
+        // Neighbors on a line share their end, which is no news. GEOS's test for the first and last segment of a
+        // closed line never holds, so it is left out.
+        if i == j && count == 1 && (s + 1 == t || t + 1 == s) {
+            return Ok(true);
+        }
+        for k in 0..count {
+            nodes.push(node_on(points, lines, i, s, item(&found, k)?)?);
+        }
+        for k in 0..count {
+            nodes.push(node_on(points, lines, j, t, item(&found, k)?)?);
+        }
+        Ok(true)
+    })?;
+    for line in 0..lines.len() {
+        let Line { first, end } = line_at(lines, points, line)?;
+        nodes.push(Node { line, segment: first, point: points[first], is_interior: false, octant: octant(points[first], points[first + 1]) });
+        nodes.push(Node { line, segment: end - 1, point: points[end - 1], is_interior: false, octant: 0 });
+    }
+    sort_nodes(&mut nodes);
+    add_collapses(points, lines, &mut nodes)?;
+    sort_nodes(&mut nodes);
+    let (pieces, starts) = split(points, &nodes)?;
+    if !is_settled(&pieces, &starts)? {
+        return Err(Error::Unsettled);
+    }
+    Ok((pieces, starts))
+}
+
+/// Where a line goes to a point and comes straight back, it gets a node there. As GEOS's
+/// `SegmentNodeList::addCollapsedNodes`.
+fn add_collapses(points: &[Point], lines: &[Line], nodes: &mut Vec<Node>) -> Result<(), Error> {
+    let mut found = Vec::new();
+    // Two equal nodes with one vertex between them.
+    for k in 1..nodes.len() {
+        let (before, here) = (nodes[k - 1], nodes[k]);
+        if before.line != here.line || !before.point.is_at(here.point) || here.segment < before.segment {
+            continue;
+        }
+        let between = here.segment - before.segment;
+        let between = if here.is_interior { between } else { between.wrapping_sub(1) };
+        if between == 1 {
+            found.push((here.line, before.segment.checked_add(1).ok_or(Error::Fault)?));
+        }
+    }
+    // A vertex between two equal ones.
+    for line in 0..lines.len() {
+        let Line { first, end } = line_at(lines, points, line)?;
+        for i in first..end - 2 {
+            if points[i].is_at(points[i + 2]) {
+                found.push((line, i + 1));
+            }
+        }
+    }
+    for (line, vertex) in found {
+        let Line { first, end } = line_at(lines, points, line)?;
+        if vertex < first || vertex >= end {
+            return Err(Error::Fault);
+        }
+        let octant = if vertex + 1 < end { octant(points[vertex], points[vertex + 1]) } else { 0 };
+        nodes.push(Node { line, segment: vertex, point: points[vertex], is_interior: false, octant });
+    }
+    Ok(())
+}
+
+/// The pieces between each two nodes in a row of one line, as GEOS's `SegmentNodeList::createSplitEdgePts`.
+fn split(points: &[Point], nodes: &[Node]) -> Result<(Vec<Point>, Vec<Line>), Error> {
+    let (mut pieces, mut starts) = (Vec::new(), Vec::new());
+    for k in 1..nodes.len() {
+        let (from, to) = (nodes[k - 1], nodes[k]);
+        if from.line != to.line {
+            continue;
+        }
+        if to.segment < from.segment || to.segment >= points.len() {
+            return Err(Error::Fault);
+        }
+        let first = pieces.len();
+        pieces.push(from.point);
+        if to.segment == from.segment {
+            pieces.push(to.point);
+        } else {
+            for i in from.segment + 1..to.segment + 1 {
+                pieces.push(points[i]);
+            }
+            // A node at a vertex is that vertex.
+            if to.is_interior {
+                pieces.push(to.point);
+            }
+        }
+        starts.push(Line { first, end: pieces.len() });
+    }
+    Ok((pieces, starts))
+}
+
+/// Whether no two pieces cross or touch other than at their ends, as GEOS's `FastNodingValidator`.
+fn is_settled(points: &[Point], lines: &[Line]) -> Result<bool, Error> {
+    let mut is_settled = true;
+    pairs(points, lines, &mut |i, s, j, t| {
+        if i == j && s == t {
+            return Ok(true);
+        }
+        let (a, b) = (line_at(lines, points, i)?, line_at(lines, points, j)?);
+        if s < a.first || s >= a.end - 1 || t < b.first || t >= b.end - 1 {
+            return Err(Error::Fault);
+        }
+        let (p0, p1, q0, q1) = (points[s], points[s + 1], points[t], points[t + 1]);
+        let is_inside = |x: Point| !(x.is_at(p0) || x.is_at(p1)) || !(x.is_at(q0) || x.is_at(q1));
+        let is_interior = match meeting(p0, p1, q0, q1)? {
+            Meeting::Apart => false,
+            Meeting::Touch(x) | Meeting::Proper(x) => is_inside(x),
+            Meeting::Overlap(x, y) => is_inside(x) || is_inside(y),
+        };
+        // Two vertices meet where one isn't the end of its piece.
+        let ends = [s == a.first, s + 2 == a.end, t == b.first, t + 2 == b.end];
+        let is_neighbor = i == j && (s + 1 == t || t + 1 == s);
+        let at_vertex = |x: Point, y: Point, x_end: bool, y_end: bool| !(x_end && y_end) && x.is_at(y);
+        let is_vertex = !is_neighbor
+            && (at_vertex(p0, q0, ends[0], ends[2])
+                || at_vertex(p0, q1, ends[0], ends[3])
+                || at_vertex(p1, q0, ends[1], ends[2])
+                || at_vertex(p1, q1, ends[1], ends[3]));
+        if is_interior || is_vertex {
+            is_settled = false;
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    Ok(is_settled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bowtie ring is cut where it crosses itself: four pieces.
+    #[partial]
+    #[test]
+    fn cuts_a_bowtie() {
+        let points = [
+            Point::new(0.0, 0.0),
+            Point::new(2.0, 2.0),
+            Point::new(2.0, 0.0),
+            Point::new(0.0, 2.0),
+            Point::new(0.0, 0.0),
+        ];
+        let lines = [Line { first: 0, end: 5 }];
+        let Ok((pieces, starts)) = node(&points, &lines) else { panic!("it cuts") };
+        assert!(starts.len() == 3);
+        assert!(pieces.len() == 9);
+        assert!(pieces[1].is_at(Point::new(1.0, 1.0)));
+    }
+}

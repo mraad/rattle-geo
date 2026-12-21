@@ -1,0 +1,57 @@
+//! Why there is no answer.
+
+use robust::{NonFinite, Point, Real};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// A coordinate is NaN or infinite.
+    NonFinite,
+    /// GEOS throws an exception here.
+    Throws,
+    /// The cut edges still cross, so GEOS would snap them, which this library doesn't do.
+    Unsettled,
+    /// A coordinate other than zero is below 1e-100 or above 1e100. Products in the orientation test of GEOS can
+    /// then round to zero or overflow, so that its answer depends on the order of its steps, which a repair here
+    /// doesn't follow.
+    Rounding,
+    /// A fault in this library. The proofs show that it can't panic, but not that this never comes up.
+    Fault,
+}
+
+impl From<NonFinite> for Error {
+    fn from(_: NonFinite) -> Error {
+        Error::NonFinite
+    }
+}
+
+/// An item of a list, where no proof says that the index is in range.
+#[inline]
+pub fn item<T: Copy>(items: &[T], at: usize) -> Result<T, Error> {
+    if at < items.len() { Ok(items[at]) } else { Err(Error::Fault) }
+}
+
+/// Changes an item of a list, where no proof says that the index is in range.
+#[inline]
+pub fn put<T: Copy>(items: &mut [T], at: usize, value: T) -> Result<(), Error> {
+    if at < items.len() {
+        items[at] = value;
+        Ok(())
+    } else {
+        Err(Error::Fault)
+    }
+}
+
+/// Whether each coordinate is zero, or between 1e-100 and 1e100 in size, so that no product in an orientation
+/// test underflows or overflows.
+pub fn is_moderate(points: &[Point]) -> bool {
+    let (zero, low, high) = (Real::new(0.0), Real::new(1e-100), Real::new(1e100));
+    for &point in points {
+        for v in [point.x, point.y] {
+            let size = if v < zero { zero - v } else { v };
+            if size != zero && !(size >= low && size <= high) {
+                return false;
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use length, ⊤
+use Rattle.repair.crate.given as given
+from Rattle.repair.crate.given use chains-chains_of-given, valid-is_valid_range-given, valid-is_ring_nested-given, make-make_valid-given
+
+abbrev pub chains-chains_of {𝓁} : chains-chains_of-given {𝓁, _}
+chains-chains_of = record {
+  loop-line = λ _. ⊤;
+  loop-start = λ now. (now.start < now.end) × (now.end ≤ length now.points.now);
+  loop-start-measure = λ now. now.end - now.start;
+  loop-last = λ now. (now.start < now.last) × (now.last < now.end) × (now.end ≤ length now.points.now);
+  loop-last-measure = λ now. now.end - now.last;
+}
+
+abbrev pub chains-halve-size {𝓁} : given.chains-halve-size-type {𝓁}
+chains-halve-size _ _ _ first last other_first other_last _ = (last - first) + (other_last - other_first)
+
+abbrev pub valid-is_valid_range {𝓁} : valid-is_valid_range-given {𝓁, _}
+valid-is_valid_range = record {
+  loop-at = λ _. ⊤;
+  loop-at-measure = λ now. now.end - now.at;
+}
+
+abbrev pub valid-is_ring_nested {𝓁} : valid-is_ring_nested-given {𝓁, _}
+valid-is_ring_nested = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. now.test.len - now.i;
+  loop-k = λ _. ⊤;
+  loop-before = λ _. ⊤;
+  loop-after = λ _. ⊤;
+}
+
+abbrev pub make-make_valid-size {𝓁} : given.make-make_valid-size-type {𝓁}
+make-make_valid-size _ at end _ = end - at
+
+abbrev pub make-make_valid {𝓁} : make-make_valid-given {𝓁, _}
+make-make_valid = record {
+  loop-member = λ now. now.args.at < now.member;
+  loop-member-measure = λ now. now.end - now.member;
+}

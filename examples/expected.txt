@@ -1,0 +1,25 @@
+== contracts
+5 of 8 marks are set
+that is 62 percent
+== square
+all good
+== repaired
+valid before: Ok(false), after: Ok(true)
+parts after: [MultiPolygon, Polygon, Polygon]
+(5 2) within before: Ok(false), after: Ok(true)
+== predicates
+playground: intersects, within, covered by (2FF1FF212)
+garden next door: intersects, touches (FF2F11212)
+building site: intersects, overlaps (212101212)
+footpath: intersects, crosses (101FF0212)
+duck in the pond: disjoint (FF0FFF212)
+gate: intersects, touches, covered by (F0FFFF212)
+a ring that isn't closed: Some(BadRing)
+== points
+west: 81 of 441 shops inside, 121 with its border
+east: 81 of 441 shops inside, 121 with its border
+north: 96 of 441 shops inside, 156 with its border
+== many_pairs
+3428 of 3999 pairs overlap
+== proved
+3 covered, 1 not

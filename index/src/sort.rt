@@ -1,0 +1,176 @@
+//! Sorts as `std::sort` of GNU's C++ library does, which GEOS uses.
+//!
+//! The order of equal items, and the result for an order that contradicts itself, show in answers where
+//! rounding makes the geometry inconsistent. The steps are those of introsort: quicksort down to short parts,
+//! with the median of three as pivot, and then one insertion sort. What takes too many cuts gets a heapsort: the
+//! coordinates of a smooth ring do, since they rise and then fall.
+
+use std::marker::Unconditional;
+
+const SHORT: usize = 16;
+
+pub fn sort_by_number<T>(items: &mut [T], number: impl Fn(&T) -> f64 + Unconditional + Drop) {
+    sort(items, &mut |a, b| number(a) < number(b));
+}
+
+pub fn sort<T>(items: &mut [T], is_below: &mut (impl FnMut(&T, &T) -> bool + Unconditional)) {
+    let len = items.len();
+    split(items, len, len.max(1).ilog2().saturating_mul(2), is_below);
+    for i in 1..items.len() {
+        // In C++, only a short start of the list compares with the first item before the others.
+        if i < SHORT && is_below(&items[i], &items[0]) {
+            items[..=i].rotate_right(1);
+            continue;
+        }
+        let mut at = i;
+        while at > 0 && is_below(&items[at], &items[at - 1]) {
+            items.swap(at, at - 1);
+            at -= 1;
+        }
+    }
+}
+
+fn split<T>(
+    mut items: &mut [T],
+    len: usize,
+    mut cuts: u32,
+    is_below: &mut (impl FnMut(&T, &T) -> bool + Unconditional),
+)
+    requires { len ≡ length items.old }
+{
+    while items.len() > SHORT {
+        if cuts == 0 {
+            return heap_sort(items, is_below);
+        }
+        cuts -= 1;
+        let cut = partition(items, is_below);
+        let (front, back) = items.split_at_mut(cut);
+        let rest = back.len();
+        split(back, rest, cuts, is_below);
+        items = front;
+    }
+}
+
+fn heap_sort<T>(items: &mut [T], is_below: &mut (impl FnMut(&T, &T) -> bool + Unconditional)) {
+    let (mut top, mut end) = (items.len() / 2, items.len());
+    while top > 0 {
+        top -= 1;
+        sift(items, top, is_below);
+    }
+    while end > 1 {
+        end -= 1;
+        items.swap(0, end);
+        sift(&mut items[..end], 0, is_below);
+    }
+}
+
+/// Moves an item all the way down a heap, and then up to its place, as C++ does.
+fn sift<T>(items: &mut [T], top: usize, is_below: &mut (impl FnMut(&T, &T) -> bool + Unconditional))
+    requires { top < length items.old }
+    ensures { length items.new ≡ length items.old }
+{
+    let len = items.len();
+    let mut at = top;
+    while at < (len - 1) / 2 {
+        let right = 2 * at + 2;
+        let below = if is_below(&items[right], &items[right - 1]) { right - 1 } else { right };
+        items.swap(at, below);
+        at = below;
+    }
+    // The last item can be an only child.
+    if len % 2 == 0 && at == (len - 1) / 2 {
+        items.swap(at, len - 1);
+        at = len - 1;
+    }
+    while at > top {
+        let above = (at - 1) / 2;
+        if !is_below(&items[above], &items[at]) {
+            break;
+        }
+        items.swap(above, at);
+        at = above;
+    }
+}
+
+/// Moves what is below the pivot to the front, and returns where the rest starts.
+fn partition<T>(items: &mut [T], is_below: &mut (impl FnMut(&T, &T) -> bool + Unconditional)) -> usize
+    requires { 16 < length items.old }
+    ensures { (0 < result) × (result < length items.old) }
+{
+    let (a, b, c) = (1, items.len() / 2, items.len() - 1);
+    let median = if is_below(&items[a], &items[b]) {
+        if is_below(&items[b], &items[c]) {
+            b
+        } else if is_below(&items[a], &items[c]) {
+            c
+        } else {
+            a
+        }
+    } else if is_below(&items[a], &items[c]) {
+        a
+    } else if is_below(&items[b], &items[c]) {
+        c
+    } else {
+        b
+    };
+    items.swap(0, median);
+    let (mut low, mut high) = (1, items.len());
+    loop {
+        // C++ has no test for the ends, and reads past them if the order contradicts itself.
+        while low < items.len() && is_below(&items[low], &items[0]) {
+            low += 1;
+        }
+        high -= 1;
+        while high > 0 && is_below(&items[0], &items[high]) {
+            high -= 1;
+        }
+        if low >= high {
+            return low.min(items.len() - 1);
+        }
+        items.swap(low, high);
+        low += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The expected order comes from `std::sort` of GCC 13.
+    #[partial]
+    #[test]
+    fn equal_items_end_up_as_in_cpp() {
+        let mut items: Vec<(u32, u32)> = (0..40).map(|i: u32| (i.wrapping_mul(7) % 5, i)).collect();
+        sort_by_number(&mut items, |item| item.0 as f64);
+        let order: Vec<u32> = items.iter().map(|item| item.1).collect();
+        assert!(order == EXPECTED);
+    }
+
+    /// Lists that rise and then fall, with equal items. The expected sum of their orders comes from `std::sort` of
+    /// GCC 13, and needs its heapsort.
+    #[partial]
+    #[test]
+    fn rising_and_falling_items_end_up_as_in_cpp() {
+        let (mut sum, mut calls) = (0_u64, 0_u64);
+        for len in 0..600_u64 {
+            let mut items: Vec<(u64, u64)> = Vec::new();
+            for i in 0..len {
+                items.push((i.min(len.wrapping_sub(i)) / (len % 4).wrapping_add(1), i));
+            }
+            sort(&mut items, &mut |a, b| {
+                calls = calls.wrapping_add(1);
+                a.0 < b.0
+            });
+            for item in &items {
+                sum = sum.wrapping_mul(31).wrapping_add(item.1);
+            }
+        }
+        assert!(sum == SUM);
+        assert!(calls == CALLS);
+    }
+
+    const SUM: u64 = 16372440500938293360;
+    const CALLS: u64 = 2523344;
+
+    const EXPECTED: [u32; 40] = [10, 20, 25, 15, 30, 35, 5, 0, 33, 8, 28, 13, 3, 38, 23, 18, 31, 1, 36, 26, 21, 6, 16, 11, 39, 19, 4, 34, 9, 29, 14, 24, 12, 27, 32, 7, 17, 37, 2, 22];
+}

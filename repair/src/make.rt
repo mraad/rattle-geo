@@ -1,0 +1,466 @@
+//! Repair, as GEOS's `MakeValid` with the linework rule. A valid geometry comes back as it is. A line is cut where
+//! it meets itself, and its equal parts are kept once. An area is cut the same way, and then rebuilt in rounds,
+//! with the edges that are left as lines and the points that fell out as points. A collection gets each of its
+//! members repaired.
+
+use crate::area::{Polygon, build_area, lines, polygons, rounds};
+use crate::chains::Line;
+use crate::error::{Error, is_moderate, item};
+use crate::graph::{Graph, faces};
+use crate::noding::node;
+use crate::valid::{are_finite, is_valid_range, ring_at, ring_index, vertex};
+use geometry::geom::{Builder, Geom, Kind};
+use geometry::key::{Key, key_of, point_of};
+use robust::{Point, Real, is_on_segment, plain};
+
+/// The repaired geometry. An error where GEOS throws, where it would have to snap, or where a coordinate is NaN or
+/// infinite, which GEOS often repairs into odd shapes.
+pub fn repair(geom: &Geom) -> Result<Geom, Error> {
+    let end = geom.elems.len();
+    if end == 0 || item(&geom.elems, 0)?.end != end {
+        return Err(Error::Fault);
+    }
+    let mut to = Builder::new();
+    make_valid(geom, 0, end, &mut to)?;
+    to.finish().map_err(|_| Error::Fault)
+}
+
+/// Adds the repair of the element `at`, which ends at `end`.
+fn make_valid(geom: &Geom, at: usize, end: usize, to: &mut Builder) -> Result<(), Error>
+    requires { at < end }
+{
+    let elem = item(&geom.elems, at)?;
+    if elem.end != end {
+        return Err(Error::Fault);
+    }
+    // Before validity: GEOS's own check can throw at an earlier member and never see the NaN.
+    if !are_finite(geom, at, end)? {
+        return Err(Error::NonFinite);
+    }
+    if is_valid_range(geom, at, end)? {
+        return copy(geom, at, end, to);
+    }
+    if !is_moderate_range(geom, at, end)? {
+        return Err(Error::Rounding);
+    }
+    match elem.kind {
+        Kind::Point | Kind::MultiPoint | Kind::LinearRing => Err(Error::Throws),
+        Kind::Line => {
+            let points = line_points(geom, elem.first_ring, elem.rings)?;
+            match line(&points)? {
+                Linework::Lines(lines) => put_lines(to, &lines),
+                Linework::Point(point) => put_points(to, &[point]),
+                Linework::Empty => return Err(Error::Throws),
+            }
+            Ok(())
+        }
+        Kind::MultiLine => multiline(geom, at, end, to),
+        Kind::Polygon => area(geom, at, at + 1, to),
+        Kind::MultiPolygon => area(geom, at + 1, end, to),
+        Kind::Collection => {
+            to.begin(Kind::Collection);
+            let mut member = at + 1;
+            while member < end {
+                let member_end = item(&geom.elems, member)?.end;
+                if member_end <= member || member_end > end {
+                    return Err(Error::Fault);
+                }
+                make_valid(geom, member, member_end, to)?;
+                member = member_end;
+            }
+            to.end();
+            Ok(())
+        }
+    }
+}
+
+/// Whether each coordinate of the elements `at..end` is moderate, as `is_moderate` says.
+fn is_moderate_range(geom: &Geom, at: usize, end: usize) -> Result<bool, Error> {
+    for i in at..end {
+        let elem = item(&geom.elems, i)?;
+        if !matches!(elem.kind, Kind::Point | Kind::Line | Kind::LinearRing | Kind::Polygon) {
+            continue;
+        }
+        for number in 0..elem.rings {
+            let ring = ring_at(geom, ring_index(elem, number)?)?;
+            for k in 0..ring.len {
+                if !is_moderate(&[vertex(geom, ring, k)?]) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A copy of the elements `at..end`.
+fn copy(geom: &Geom, at: usize, end: usize, to: &mut Builder) -> Result<(), Error> {
+    let mut open: Vec<usize> = Vec::new();
+    for i in at..end {
+        for _ in 0..open.len() {
+            match open.last() {
+                Some(&last) if last <= i => {
+                    to.end();
+                    open.pop();
+                }
+                _ => break,
+            }
+        }
+        let elem = item(&geom.elems, i)?;
+        to.begin(elem.kind);
+        match elem.kind {
+            Kind::Point | Kind::Line | Kind::LinearRing | Kind::Polygon => {
+                for number in 0..elem.rings {
+                    let ring = ring_at(geom, ring_index(elem, number)?)?;
+                    to.ring();
+                    for k in 0..ring.len {
+                        let p = vertex(geom, ring, k)?;
+                        to.vertex(plain(p.x), plain(p.y));
+                    }
+                }
+                to.end();
+            }
+            _ => open.push(elem.end),
+        }
+    }
+    for _ in 0..open.len() {
+        to.end();
+    }
+    Ok(())
+}
+
+/// The points of a line, or of the first `rings` rings from `first`, without points twice in a row.
+fn line_points(geom: &Geom, first: usize, rings: usize) -> Result<Vec<Point>, Error> {
+    let mut points: Vec<Point> = Vec::new();
+    if rings > 0 {
+        let ring = ring_at(geom, first)?;
+        for k in 0..ring.len {
+            let p = vertex(geom, ring, k)?;
+            let is_new = match points.last() {
+                Some(last) => !last.is_at(p),
+                None => true,
+            };
+            if is_new {
+                points.push(p);
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// What a repaired line is.
+#[derive(Drop)]
+enum Linework {
+    Empty,
+    Point(Point),
+    Lines(Vec<Vec<Point>>),
+}
+
+/// A line as GEOS's union with its first point: cut where it meets itself, with equal parts once, and merged at
+/// each node that only two parts meet. A line that stays at one point is that point.
+fn line(points: &[Point]) -> Result<Linework, Error> {
+    match points.len() {
+        0 => return Ok(Linework::Empty),
+        1 => return Ok(Linework::Point(points[0])),
+        _ => {}
+    }
+    if !is_moderate(points) {
+        return Err(Error::Rounding);
+    }
+    let (pieces, starts) = node(points, &[Line { first: 0, end: points.len() }])?;
+    if !is_moderate(&pieces) {
+        return Err(Error::Rounding);
+    }
+    let graph = Graph::new(&pieces, &starts)?;
+    let all = vec![true; graph.edges()];
+    Ok(Linework::Lines(lines(&graph, &all)?))
+}
+
+/// Each member line repaired. Points come before lines, in a collection if there are both.
+fn multiline(geom: &Geom, at: usize, end: usize, to: &mut Builder) -> Result<(), Error>
+    requires { at < end }
+{
+    let (mut points, mut all) = (Vec::new(), Vec::new());
+    for member in at + 1..end {
+        let elem = item(&geom.elems, member)?;
+        match line(&line_points(geom, elem.first_ring, elem.rings)?)? {
+            Linework::Empty => {}
+            Linework::Point(point) => points.push(point),
+            Linework::Lines(lines) => {
+                for line in lines {
+                    all.push(line);
+                }
+            }
+        }
+    }
+    match (points.is_empty(), all.is_empty()) {
+        (false, false) => {
+            to.begin(Kind::Collection);
+            put_points(to, &points);
+            put_lines(to, &all);
+            to.end();
+        }
+        (false, true) => put_points(to, &points),
+        (true, false) => put_lines(to, &all),
+        (true, true) => return Err(Error::Throws),
+    }
+    Ok(())
+}
+
+/// The polygons `elems[first..end]`, repaired together.
+fn area(geom: &Geom, first: usize, end: usize, to: &mut Builder) -> Result<(), Error> {
+    // The rings without points twice in a row, as GEOS's `EdgeNodingBuilder` adds them, and every vertex.
+    let (mut points, mut rings, mut vertices) = (Vec::new(), Vec::new(), Vec::new());
+    let mut start = None;
+    for at in first..end {
+        let elem = item(&geom.elems, at)?;
+        for number in 0..elem.rings {
+            let ring = ring_at(geom, ring_index(elem, number)?)?;
+            for k in 0..ring.len {
+                vertices.push(key_of(vertex(geom, ring, k)?));
+            }
+            let these = line_points(geom, ring_index(elem, number)?, 1)?;
+            if start.is_none() {
+                start = these.first().copied();
+            }
+            if these.len() >= 2 {
+                let first = points.len();
+                points.extend_from_slice(&these);
+                rings.push(Line { first, end: points.len() });
+            }
+        }
+    }
+    let Some(start) = start else { return Err(Error::Throws) };
+    if !is_moderate(&points) {
+        return Err(Error::Rounding);
+    }
+    let (pieces, starts) = node(&points, &rings)?;
+    if !is_moderate(&pieces) {
+        return Err(Error::Rounding);
+    }
+    let graph = Graph::new(&pieces, &starts)?;
+    let mut nodes: Vec<Key> = Vec::new();
+    for &point in &graph.nodes {
+        nodes.push(key_of(point));
+    }
+    // GEOS's union with the first point keeps that point if no line passes it. Then the cut edges have two
+    // dimensions, and GEOS throws at its first overlay, after a round that builds an area.
+    let mut is_alone = nodes.binary_search(&key_of(start)).is_err();
+    for edge in 0..graph.edges() {
+        let (a, b) = item(&graph.ends, edge)?;
+        if is_alone && is_on_segment(start, graph.point(a)?, graph.point(b)?)? {
+            is_alone = false;
+        }
+    }
+    if is_alone {
+        nodes.push(key_of(start));
+        nodes.sort_unstable();
+    }
+    vertices.sort_unstable();
+    vertices.dedup();
+    let mut fallen = Vec::new();
+    for &key in &vertices {
+        if nodes.binary_search(&key).is_err() {
+            fallen.push(point_of(key));
+        }
+    }
+    if has_sliver(&graph)? {
+        return Err(Error::Unsettled);
+    }
+    let base = faces(&graph)?;
+    if is_alone && graph.edges() > 0 && build_area(&graph, &vec![true; graph.edges()], &base)?.contains(&true) {
+        return Err(Error::Throws);
+    }
+    let (inside, alive) = rounds(&graph, &base)?;
+    let polygons = polygons(&graph, &base, &inside)?;
+    let lines = lines(&graph, &alive)?;
+    // The area, the cut edges, and the points that fell out, in a collection unless only one is there.
+    let mut parts = 0usize;
+    for is_there in [!polygons.is_empty(), !lines.is_empty() || is_alone, !fallen.is_empty()] {
+        if is_there {
+            parts = parts.saturating_add(1);
+        }
+    }
+    if parts != 1 {
+        to.begin(Kind::Collection);
+    }
+    if !polygons.is_empty() {
+        put_polygons(to, &polygons);
+    }
+    match (lines.is_empty(), is_alone) {
+        (false, false) => put_lines(to, &lines),
+        (true, true) => put_point(to, start),
+        (false, true) => {
+            to.begin(Kind::Collection);
+            for line in &lines {
+                put_line(to, line);
+            }
+            put_point(to, start);
+            to.end();
+        }
+        (true, false) => {}
+    }
+    if !fallen.is_empty() {
+        put_points(to, &fallen);
+    }
+    if parts != 1 {
+        to.end();
+    }
+    Ok(())
+}
+
+fn size(v: Real) -> Real {
+    if v < Real::new(0.0) { Real::new(0.0) - v } else { v }
+}
+
+/// Whether two edges leave a node so close together that the far end of one is within 16 units in the last place
+/// of the other's line. GEOS's overlays inside `MakeValid` can snap such slivers away: the union of the two valid
+/// triangles `POLYGON ((0.19999999999999998 1.7999999999999996, 0.2 1.7999999999999998, 0.2 1.7999999999999996,
+/// 0.19999999999999998 1.7999999999999996))` and `POLYGON ((0.1 1.0999999999999999, 0.19999999999999998
+/// 1.7999999999999996, 0.2 1.7999999999999996, 0.1 1.0999999999999999))` is empty there. See known.md.
+fn has_sliver(graph: &Graph) -> Result<bool, Error> {
+    let near = Real::new(16.0 * f64::EPSILON);
+    for node in 0..graph.nodes.len() {
+        let at = graph.point(node)?;
+        let out = graph.out(node)?;
+        for k in 0..out.len() {
+            let (a, b) = (graph.point(graph.to(out[k])?)?, graph.point(graph.to(out[(k + 1) % out.len()])?)?);
+            let (ax, ay, bx, by) = (a.x - at.x, a.y - at.y, b.x - at.x, b.y - at.y);
+            let mut scale = size(at.x);
+            let mut long = size(ax);
+            for v in [at.y, a.x, a.y, b.x, b.y] {
+                if size(v) > scale {
+                    scale = size(v);
+                }
+            }
+            for v in [ay, bx, by] {
+                if size(v) > long {
+                    long = size(v);
+                }
+            }
+            let (cross, dot) = (ax * by - ay * bx, ax * bx + ay * by);
+            if out.len() > 1 && dot > Real::new(0.0) && size(cross) <= near * scale * long {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn put_ring(to: &mut Builder, points: &[Point]) {
+    to.ring();
+    for p in points {
+        to.vertex(plain(p.x), plain(p.y));
+    }
+}
+
+fn put_polygon(to: &mut Builder, polygon: &Polygon) {
+    to.begin(Kind::Polygon);
+    put_ring(to, &polygon.shell);
+    for hole in &polygon.holes {
+        put_ring(to, hole);
+    }
+    to.end();
+}
+
+fn put_polygons(to: &mut Builder, polygons: &[Polygon]) {
+    if let [polygon] = polygons {
+        return put_polygon(to, polygon);
+    }
+    to.begin(Kind::MultiPolygon);
+    for polygon in polygons {
+        put_polygon(to, polygon);
+    }
+    to.end();
+}
+
+fn put_line(to: &mut Builder, line: &[Point]) {
+    to.begin(Kind::Line);
+    put_ring(to, line);
+    to.end();
+}
+
+fn put_lines(to: &mut Builder, lines: &[Vec<Point>]) {
+    if let [line] = lines {
+        return put_line(to, line);
+    }
+    to.begin(Kind::MultiLine);
+    for line in lines {
+        put_line(to, line);
+    }
+    to.end();
+}
+
+fn put_point(to: &mut Builder, point: Point) {
+    to.begin(Kind::Point);
+    to.ring();
+    to.vertex(plain(point.x), plain(point.y));
+    to.end();
+}
+
+fn put_points(to: &mut Builder, points: &[Point]) {
+    if let [point] = points {
+        return put_point(to, *point);
+    }
+    to.begin(Kind::MultiPoint);
+    for &point in points {
+        put_point(to, point);
+    }
+    to.end();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[partial]
+    fn polygon(points: &[(f64, f64)]) -> Geom {
+        let mut b = Builder::new();
+        b.begin(Kind::Polygon);
+        b.ring();
+        for &(x, y) in points {
+            b.vertex(x, y);
+        }
+        b.end();
+        let Ok(geom) = b.finish() else { panic!("it builds") };
+        geom
+    }
+
+    /// A bowtie becomes its two triangles, as in GEOS: MULTIPOLYGON (((0 0, 0 2, 1 1, 0 0)), ((1 1, 2 2, 2 0, 1 1))).
+    #[partial]
+    #[test]
+    fn splits_a_bowtie() {
+        let Ok(fixed) = repair(&polygon(&[(0.0, 0.0), (2.0, 2.0), (2.0, 0.0), (0.0, 2.0), (0.0, 0.0)])) else {
+            panic!("it repairs")
+        };
+        assert!(fixed.elems.len() == 3);
+        assert!(matches!(fixed.elems.first(), Some(elem) if elem.kind == Kind::MultiPolygon));
+        assert!(fixed.rings.len() == 2);
+        assert!(fixed.xs.len() == 8);
+    }
+
+    /// A valid polygon comes back as it is.
+    #[partial]
+    #[test]
+    fn keeps_a_square() {
+        let square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)];
+        let Ok(fixed) = repair(&polygon(&square)) else { panic!("it repairs") };
+        assert!(matches!(fixed.elems.first(), Some(elem) if elem.kind == Kind::Polygon));
+        assert!(fixed.elems.len() == 1 && fixed.xs.len() == 5 && fixed.ys.len() == 5);
+        for (i, &(x, y)) in square.iter().enumerate() {
+            assert!(fixed.xs.get(i) == Some(&x) && fixed.ys.get(i) == Some(&y));
+        }
+    }
+
+    /// A polygon that is only a line between two points becomes that line.
+    #[partial]
+    #[test]
+    fn flattens_a_collapsed_polygon() {
+        let Ok(fixed) = repair(&polygon(&[(0.0, 0.0), (2.0, 0.0), (0.0, 0.0), (0.0, 0.0)])) else {
+            panic!("it repairs")
+        };
+        assert!(fixed.elems.len() == 1);
+        assert!(matches!(fixed.elems.first(), Some(elem) if elem.kind == Kind::Line));
+        assert!(fixed.xs.len() == 2);
+    }
+}

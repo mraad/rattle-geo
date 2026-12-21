@@ -1,0 +1,687 @@
+//! Orientation, segment intersection and ring direction, with the rounding of GEOS.
+//!
+//! Written from JTS (`CGAlgorithmsDD`, `RobustLineIntersector`, `Distance` and `Orientation`), with the
+//! orientation filter and the handling of NaN and infinity of GEOS. Each operation has to stay as it is,
+//! in this order: an equal formula can round to another answer.
+#![targets("x86_64-linux")]
+#![total]
+
+use core::cmp::Ordering;
+use core::num::MaybeNan;
+use rules::Place;
+use std::ops::Range;
+use std::simd::prelude::*;
+
+pub type Real = MaybeNan<f64>;
+
+/// An orientation was asked for a third point that isn't finite. GEOS fails there too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NonFinite;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Right,
+    Straight,
+    Left,
+}
+
+#[derive(Clone, Copy)]
+pub struct Point {
+    pub x: Real,
+    pub y: Real,
+}
+
+/// What two segments share.
+#[derive(Clone, Copy)]
+pub enum Meeting {
+    Apart,
+    /// One point, which is an end of a segment.
+    Touch(Point),
+    /// One point, inside both segments.
+    Proper(Point),
+    /// Both lie on one line, and share what is between these points. They may be equal.
+    Overlap(Point, Point),
+}
+
+impl Point {
+    pub fn new(x: f64, y: f64) -> Point {
+        Point { x: MaybeNan::new(x), y: MaybeNan::new(y) }
+    }
+
+    /// Equal coordinates, so a NaN differs from itself and the two zeros are equal.
+    pub fn is_at(self, other: Point) -> bool {
+        self.x == other.x && self.y == other.y
+    }
+
+    fn is_finite(self) -> bool {
+        // Only a finite value gives a difference that isn't a NaN.
+        let (dx, dy) = (self.x - self.x, self.y - self.y);
+        dx == dx && dy == dy
+    }
+
+    fn distance(self, other: Point) -> Real {
+        let (dx, dy) = (self.x - other.x, self.y - other.y);
+        (dx * dx + dy * dy).sqrt()
+    }
+}
+
+// ---- Double-double numbers
+
+#[derive(Clone, Copy)]
+struct Dd {
+    hi: Real,
+    lo: Real,
+}
+
+/// The same bits.
+#[inline]
+pub fn plain(value: Real) -> f64 {
+    f64::from_bits(value.to_bits())
+}
+
+fn real(value: f64) -> Real {
+    MaybeNan::new(value)
+}
+
+fn dd(hi: Real) -> Dd {
+    Dd { hi, lo: real(0.0) }
+}
+
+fn add(a: Dd, b: Dd) -> Dd {
+    let s = a.hi + b.hi;
+    let t = a.lo + b.lo;
+    let e = s - a.hi;
+    let f = t - a.lo;
+    let s_low = (b.hi - e) + (a.hi - (s - e));
+    let t_low = (b.lo - f) + (a.lo - (t - f));
+    let e = s_low + t;
+    let h = s + e;
+    let e = t_low + (e + (s - h));
+    let hi = h + e;
+    Dd { hi, lo: e + (h - hi) }
+}
+
+fn subtract(a: Dd, b: Dd) -> Dd {
+    add(a, Dd { hi: -b.hi, lo: -b.lo })
+}
+
+/// The high half of a number's digits.
+fn high(a: Real) -> Real {
+    let c = real(134217729.0) * a;
+    c - (c - a)
+}
+
+fn multiply(a: Dd, b: Dd) -> Dd {
+    let (a_high, b_high) = (high(a.hi), high(b.hi));
+    let (a_low, b_low) = (a.hi - a_high, b.hi - b_high);
+    let product = a.hi * b.hi;
+    let rest = (((a_high * b_high - product) + a_high * b_low) + a_low * b_high) + a_low * b_low;
+    let rest = rest + (a.hi * b.lo + a.lo * b.hi);
+    let hi = product + rest;
+    Dd { hi, lo: rest + (product - hi) }
+}
+
+fn divide(a: Dd, b: Dd) -> Dd {
+    let quotient = a.hi / b.hi;
+    let (q_high, b_high) = (high(quotient), high(b.hi));
+    let (q_low, b_low) = (quotient - q_high, b.hi - b_high);
+    let product = quotient * b.hi;
+    let rest = (((q_high * b_high - product) + q_high * b_low) + q_low * b_high) + q_low * b_low;
+    let rest = ((((a.hi - product) - rest) + a.lo) - quotient * b.lo) / b.hi;
+    let hi = quotient + rest;
+    Dd { hi, lo: (quotient - hi) + rest }
+}
+
+fn determinant(x1: Dd, y1: Dd, x2: Dd, y2: Dd) -> Dd {
+    subtract(multiply(x1, y2), multiply(y1, x2))
+}
+
+// ---- Orientation
+
+/// `Straight` for a NaN too.
+fn side_of(hi: Real, lo: Real) -> Side {
+    let zero = real(0.0);
+    if hi < zero || (hi == zero && lo < zero) {
+        Side::Right
+    } else if hi > zero || (hi == zero && lo > zero) {
+        Side::Left
+    } else {
+        Side::Straight
+    }
+}
+
+/// On which side of the line from `a` to `b` the point `c` is.
+pub fn orientation(a: Point, b: Point, c: Point) -> Result<Side, NonFinite> {
+    if !c.is_finite() {
+        return Err(NonFinite);
+    }
+    let left = (a.x - c.x) * (b.y - c.y);
+    let right = (a.y - c.y) * (b.x - c.x);
+    let det = left - right;
+    // The bound of Ozaki et al. 2016. A NaN isn't above it.
+    if det.abs() >= (left + right).abs() * real(3.3306690621773724e-16) {
+        return Ok(side_of(det, real(0.0)));
+    }
+    let dx1 = add(dd(b.x), dd(-a.x));
+    let dy1 = add(dd(b.y), dd(-a.y));
+    let dx2 = add(dd(c.x), dd(-b.x));
+    let dy2 = add(dd(c.y), dd(-b.y));
+    let det = determinant(dx1, dy1, dx2, dy2);
+    Ok(side_of(det.hi, det.lo))
+}
+
+// ---- Envelopes of segments
+
+/// Written out, since which of the two it gives for a NaN matters.
+fn least(a: Real, b: Real) -> Real {
+    if b < a { b } else { a }
+}
+
+fn greatest(a: Real, b: Real) -> Real {
+    if a < b { b } else { a }
+}
+
+fn ranges_meet(p1: Real, p2: Real, q1: Real, q2: Real) -> bool {
+    !(least(p1, p2) > greatest(q1, q2)) && !(greatest(p1, p2) < least(q1, q2))
+}
+
+fn envelopes_meet(p1: Point, p2: Point, q1: Point, q2: Point) -> bool {
+    ranges_meet(p1.x, p2.x, q1.x, q2.x) && ranges_meet(p1.y, p2.y, q1.y, q2.y)
+}
+
+/// Whether `p` is in the envelope of `a` and `b`.
+fn is_between(p: Point, a: Point, b: Point) -> bool {
+    p.x >= least(a.x, b.x)
+        && p.x <= greatest(a.x, b.x)
+        && p.y >= least(a.y, b.y)
+        && p.y <= greatest(a.y, b.y)
+}
+
+// ---- Segment intersection
+
+/// Where the lines through `p1 p2` and `q1 q2` cross, or `None` if they are parallel.
+fn crossing(p1: Point, p2: Point, q1: Point, q2: Point) -> Option<Point> {
+    let px = subtract(dd(p1.y), dd(p2.y));
+    let py = subtract(dd(p2.x), dd(p1.x));
+    let pw = determinant(dd(p1.x), dd(p2.x), dd(p1.y), dd(p2.y));
+    let qx = subtract(dd(q1.y), dd(q2.y));
+    let qy = subtract(dd(q2.x), dd(q1.x));
+    let qw = determinant(dd(q1.x), dd(q2.x), dd(q1.y), dd(q2.y));
+    let x = determinant(py, qy, pw, qw);
+    let y = determinant(qx, px, qw, pw);
+    let w = determinant(px, qx, py, qy);
+    if w.hi == real(0.0) && w.lo == real(0.0) {
+        return None;
+    }
+    let (x, y) = (divide(x, w), divide(y, w));
+    Some(Point { x: x.hi + x.lo, y: y.hi + y.lo })
+}
+
+fn distance_to_segment(p: Point, a: Point, b: Point) -> Real {
+    if a.is_at(b) {
+        return p.distance(a);
+    }
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let square = dx * dx + dy * dy;
+    let along = ((p.x - a.x) * dx + (p.y - a.y) * dy) / square;
+    if along <= real(0.0) {
+        return p.distance(a);
+    }
+    if along >= real(1.0) {
+        return p.distance(b);
+    }
+    let across = ((a.y - p.y) * dx - (a.x - p.x) * dy) / square;
+    across.abs() * square.sqrt()
+}
+
+/// The end that is nearest to the other segment, for a crossing that rounding has moved away.
+fn nearest_end(p1: Point, p2: Point, q1: Point, q2: Point) -> Point {
+    let mut nearest = p1;
+    let mut least = distance_to_segment(p1, q1, q2);
+    let distance = distance_to_segment(p2, q1, q2);
+    if distance < least {
+        nearest = p2;
+        least = distance;
+    }
+    let distance = distance_to_segment(q1, p1, p2);
+    if distance < least {
+        nearest = q1;
+        least = distance;
+    }
+    if distance_to_segment(q2, p1, p2) < least {
+        nearest = q2;
+    }
+    nearest
+}
+
+fn proper(p1: Point, p2: Point, q1: Point, q2: Point) -> Point {
+    match crossing(p1, p2, q1, q2) {
+        Some(at) if is_between(at, p1, p2) && is_between(at, q1, q2) => at,
+        _ => nearest_end(p1, p2, q1, q2),
+    }
+}
+
+fn overlap(p1: Point, p2: Point, q1: Point, q2: Point) -> Meeting {
+    let q1_in = is_between(q1, p1, p2);
+    let q2_in = is_between(q2, p1, p2);
+    let p1_in = is_between(p1, q1, q2);
+    let p2_in = is_between(p2, q1, q2);
+    if q1_in && q2_in {
+        return Meeting::Overlap(q1, q2);
+    }
+    if p1_in && p2_in {
+        return Meeting::Overlap(p1, p2);
+    }
+    // One end of each is in the other segment. If those are one point, the segments only touch.
+    let (q, p) = match (q1_in, q2_in, p1_in, p2_in) {
+        (true, _, true, _) => (q1, p1),
+        (true, _, _, true) => (q1, p2),
+        (_, true, true, _) => (q2, p1),
+        (_, true, _, true) => (q2, p2),
+        _ => return Meeting::Apart,
+    };
+    if q.is_at(p) { Meeting::Touch(q) } else { Meeting::Overlap(q, p) }
+}
+
+fn same_side(a: Side, b: Side) -> bool {
+    a == b && a != Side::Straight
+}
+
+/// What the segments `p1 p2` and `q1 q2` share.
+pub fn meeting(p1: Point, p2: Point, q1: Point, q2: Point) -> Result<Meeting, NonFinite> {
+    if !envelopes_meet(p1, p2, q1, q2) {
+        return Ok(Meeting::Apart);
+    }
+    let q1_side = orientation(p1, p2, q1)?;
+    let q2_side = orientation(p1, p2, q2)?;
+    if same_side(q1_side, q2_side) {
+        return Ok(Meeting::Apart);
+    }
+    let p1_side = orientation(q1, q2, p1)?;
+    let p2_side = orientation(q1, q2, p2)?;
+    if same_side(p1_side, p2_side) {
+        return Ok(Meeting::Apart);
+    }
+    let q1_on = q1_side == Side::Straight;
+    let q2_on = q2_side == Side::Straight;
+    let p1_on = p1_side == Side::Straight;
+    let p2_on = p2_side == Side::Straight;
+    if q1_on && q2_on && p1_on && p2_on {
+        return Ok(overlap(p1, p2, q1, q2));
+    }
+    // A shared end comes first, so that both segments give the same bits.
+    Ok(if p1.is_at(q1) || p1.is_at(q2) {
+        Meeting::Touch(p1)
+    } else if p2.is_at(q1) || p2.is_at(q2) {
+        Meeting::Touch(p2)
+    } else if q1_on {
+        Meeting::Touch(q1)
+    } else if q2_on {
+        Meeting::Touch(q2)
+    } else if p1_on {
+        Meeting::Touch(p1)
+    } else if p2_on {
+        Meeting::Touch(p2)
+    } else {
+        Meeting::Proper(proper(p1, p2, q1, q2))
+    })
+}
+
+/// The same test as at the start of `meeting`, for two paths with these ends that don't turn back.
+pub fn may_meet(p1: Point, p2: Point, q1: Point, q2: Point) -> bool {
+    envelopes_meet(p1, p2, q1, q2)
+}
+
+/// The quarter that a direction points to, counterclockwise. The two points have to differ.
+pub fn quarter(from: Point, to: Point) -> u8 {
+    match (to.x >= from.x, to.y >= from.y) {
+        (true, true) => 0,
+        (false, true) => 1,
+        (false, false) => 2,
+        (true, false) => 3,
+    }
+}
+
+/// The same from the differences, as GEOS does it at a node. An infinity less itself is a NaN, which is below zero here.
+fn quarter_at(from: Point, to: Point) -> u8 {
+    let zero = real(0.0);
+    quarter(Point { x: zero, y: zero }, Point { x: to.x - from.x, y: to.y - from.y })
+}
+
+/// Compares the directions from `origin` to `p` and to `q`, counterclockwise from the x axis.
+pub fn compare_angles(origin: Point, p: Point, q: Point) -> Result<Ordering, NonFinite> {
+    let (p_quarter, q_quarter) = (quarter_at(origin, p), quarter_at(origin, q));
+    if p_quarter != q_quarter {
+        return Ok(if p_quarter > q_quarter { Ordering::Greater } else { Ordering::Less });
+    }
+    Ok(match orientation(origin, q, p)? {
+        Side::Left => Ordering::Greater,
+        Side::Straight => Ordering::Equal,
+        Side::Right => Ordering::Less,
+    })
+}
+
+/// Where `p` is seen from `origin`: between two directions, beyond them, or on one of them.
+fn is_between_angles(origin: Point, p: Point, low: Point, high: Point) -> Result<Option<bool>, NonFinite> {
+    let from_low = compare_angles(origin, p, low)?;
+    if from_low == Ordering::Equal {
+        return Ok(None);
+    }
+    let from_high = compare_angles(origin, p, high)?;
+    if from_high == Ordering::Equal {
+        return Ok(None);
+    }
+    Ok(Some(from_low == Ordering::Greater && from_high == Ordering::Less))
+}
+
+/// Whether two paths through a node cross there. Each one is given by its neighbors of the node.
+pub fn is_crossing(node: Point, a: [Point; 2], b: [Point; 2]) -> Result<bool, NonFinite> {
+    let [mut low, mut high] = a;
+    if compare_angles(node, low, high)? == Ordering::Greater {
+        [high, low] = a;
+    }
+    let Some(first) = is_between_angles(node, b[0], low, high)? else {
+        return Ok(false);
+    };
+    let Some(second) = is_between_angles(node, b[1], low, high)? else {
+        return Ok(false);
+    };
+    Ok(first != second)
+}
+
+// ---- Rings
+
+fn vertex(xs: &[f64], ys: &[f64], i: usize) -> Point {
+    match (xs.get(i), ys.get(i)) {
+        (Some(&x), Some(&y)) => Point::new(x, y),
+        _ => Point::new(f64::NAN, f64::NAN),
+    }
+}
+
+/// As in GEOS, only `b` is in the range if `a` is a NaN, and nothing if `b` is one.
+fn is_in_range(v: Real, a: Real, b: Real) -> bool {
+    let least = if a < b { a } else { b };
+    let greatest = if a > b { a } else { b };
+    v >= least && v <= greatest
+}
+
+/// Whether a point is on a segment, which may have no length.
+pub fn is_on_segment(p: Point, a: Point, b: Point) -> Result<bool, NonFinite> {
+    if !is_in_range(p.x, a.x, b.x) || !is_in_range(p.y, a.y, b.y) {
+        return Ok(false);
+    }
+    Ok(p.is_at(a) || orientation(a, b, p)? == Side::Straight)
+}
+
+/// What a ray from a point to the right does with a segment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ray {
+    Misses,
+    Crosses,
+    /// The point is on the segment.
+    StartsOn,
+}
+
+fn ray(p: Point, a: Point, b: Point) -> Result<Ray, NonFinite> {
+    if a.x < p.x && b.x < p.x {
+        return Ok(Ray::Misses);
+    }
+    if p.is_at(b) {
+        return Ok(Ray::StartsOn);
+    }
+    if a.y == p.y && b.y == p.y {
+        let is_on = (a.x <= p.x && p.x <= b.x) || (b.x <= p.x && p.x <= a.x);
+        return Ok(if is_on { Ray::StartsOn } else { Ray::Misses });
+    }
+    // The half-open test counts a vertex on the ray once.
+    if (a.y > p.y && b.y <= p.y) || (b.y > p.y && a.y <= p.y) {
+        let side = orientation(a, b, p)?;
+        if side == Side::Straight {
+            return Ok(Ray::StartsOn);
+        }
+        if (side == Side::Left) == (a.y <= b.y) {
+            return Ok(Ray::Crosses);
+        }
+    }
+    Ok(Ray::Misses)
+}
+
+// ---- Many segments of a line
+
+/// How many segments are looked at together.
+const LANES: usize = 4;
+
+/// Whether all of `LANES` segments, from this one on, are clear of a point: each lies to one side of it. Such a segment
+/// neither holds the point nor meets a ray from it to the right, and gives no error. To a ray, those to the right
+/// aren't clear. A NaN is on no side, so it isn't clear either.
+#[inline]
+fn are_clear(p: Point, xs: &[f64], ys: &[f64], first: usize, is_ray: bool) -> bool
+    requires { (first + 4 < length xs.now) × (first + 4 < length ys.now) }
+{
+    let (x, y) = (Simd::<f64, LANES>::splat(plain(p.x)), Simd::<f64, LANES>::splat(plain(p.y)));
+    let (from_x, to_x) = (Simd::<f64, LANES>::from_slice(&xs[first..]), Simd::<f64, LANES>::from_slice(&xs[first + 1..]));
+    let (from_y, to_y) = (Simd::<f64, LANES>::from_slice(&ys[first..]), Simd::<f64, LANES>::from_slice(&ys[first + 1..]));
+    let left = from_x.simd_lt(x) & to_x.simd_lt(x);
+    let beyond = (from_y.simd_lt(y) & to_y.simd_lt(y)) | (from_y.simd_gt(y) & to_y.simd_gt(y));
+    let clear = left | beyond;
+    if is_ray { clear.all() } else { (clear | (from_x.simd_gt(x) & to_x.simd_gt(x))).all() }
+}
+
+/// Whether a point is on one of these segments of a line.
+pub fn is_on_one(p: Point, xs: &[f64], ys: &[f64], segments: Range<usize>) -> Result<bool, NonFinite>
+    requires { (segments.end < length xs.now) × (segments.end < length ys.now) }
+{
+    let mut i = segments.start;
+    while i < segments.end {
+        let mut end = segments.end;
+        if end - i >= LANES {
+            end = i + LANES;
+            if are_clear(p, xs, ys, i, false) {
+                i = end;
+                continue;
+            }
+        }
+        while i < end {
+            if is_on_segment(p, Point::new(xs[i], ys[i]), Point::new(xs[i + 1], ys[i + 1]))? {
+                return Ok(true);
+            }
+            i += 1;
+        }
+    }
+    Ok(false)
+}
+
+/// Where a point is in a closed ring, from the sides that a ray to the right of it crosses. This is the place after
+/// some of the sides, if it was `before` without them.
+pub fn place_after(
+    before: Place,
+    p: Point,
+    xs: &[f64],
+    ys: &[f64],
+    segments: Range<usize>,
+) -> Result<Place, NonFinite>
+    requires { (segments.end < length xs.now) × (segments.end < length ys.now) }
+{
+    let mut place = before;
+    let mut i = segments.start;
+    while i < segments.end {
+        let mut end = segments.end;
+        if end - i >= LANES {
+            end = i + LANES;
+            if are_clear(p, xs, ys, i, true) {
+                i = end;
+                continue;
+            }
+        }
+        while i < end {
+            match ray(p, Point::new(xs[i], ys[i]), Point::new(xs[i + 1], ys[i + 1]))? {
+                Ray::Misses => {}
+                Ray::Crosses => place = if place == Place::Exterior { Place::Interior } else { Place::Exterior },
+                Ray::StartsOn => return Ok(Place::Boundary),
+            }
+            i += 1;
+        }
+    }
+    Ok(place)
+}
+
+/// Whether a closed ring runs counterclockwise, from the turn at its highest point. A flat ring doesn't.
+pub fn is_ccw(xs: &[f64], ys: &[f64]) -> Result<bool, NonFinite> {
+    let len = xs.len();
+    if len < 4 {
+        return Ok(false);
+    }
+    let sides = len - 1;
+
+    // The last segment that rises to the highest point.
+    let mut top = 0;
+    let mut high = vertex(xs, ys, 0);
+    let mut low = high;
+    let mut before = high;
+    for i in 1..len {
+        let here = vertex(xs, ys, i);
+        if here.y > before.y && here.y >= high.y {
+            top = i;
+            high = here;
+            low = before;
+        }
+        before = here;
+    }
+    if top == 0 {
+        return Ok(false);
+    }
+
+    // The next point that isn't as high, and the one before it.
+    let mut last = high;
+    let mut next = high;
+    for step in 1..len {
+        last = next;
+        next = vertex(xs, ys, (top + step) % sides);
+        if next.y != high.y {
+            break;
+        }
+    }
+
+    if last.is_at(high) {
+        if low.is_at(high) || next.is_at(high) || low.is_at(next) {
+            return Ok(false);
+        }
+        Ok(orientation(low, high, next)? == Side::Left)
+    } else {
+        Ok(last.x - high.x < real(0.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[partial]
+    fn known_cases() {
+        let at = |x, y| Point::new(x, y);
+        // Too close for the filter, so the double-double numbers decide.
+        let third = 1.0 / 3.0;
+        assert!(orientation(at(0.0, 0.0), at(3.0, 1.0), at(1.0, third)) == Ok(Side::Right));
+        assert!(orientation(at(0.0, 0.0), at(1.0, 1.0), at(f64::NAN, 0.0)) == Err(NonFinite));
+
+        let (a, b) = (at(0.0, 0.0), at(10.0, 0.0));
+        assert!(matches!(meeting(a, b, at(5.0, 0.0), at(5.0, 1.0)), Ok(Meeting::Touch(_))));
+        assert!(matches!(meeting(a, b, at(5.0, -1.0), at(5.0, 1.0)), Ok(Meeting::Proper(_))));
+        assert!(matches!(meeting(a, b, at(10.0, 0.0), at(12.0, 0.0)), Ok(Meeting::Touch(_))));
+        assert!(matches!(meeting(a, b, at(11.0, 0.0), at(12.0, 0.0)), Ok(Meeting::Apart)));
+        // GEOS calls a point on a line an overlap, with that point twice.
+        assert!(matches!(meeting(a, b, at(5.0, 0.0), at(5.0, 0.0)), Ok(Meeting::Overlap(_, _))));
+
+        // Counterclockwise from the x axis, on the edges of the quarters and between them.
+        let around = [at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0), at(-1.0, 1.0), at(-1.0, 0.0), at(-1.0, -1.0), at(1.0, -1.0)];
+        for i in 1..around.len() {
+            assert!(compare_angles(a, around[i - 1], around[i]) == Ok(Ordering::Less));
+            assert!(compare_angles(a, around[i], around[i - 1]) == Ok(Ordering::Greater));
+        }
+        assert!(compare_angles(a, at(1.0, 1.0), at(3.0, 3.0)) == Ok(Ordering::Equal));
+
+        assert!(is_on_segment(at(5.0, 0.0), a, b) == Ok(true));
+        assert!(is_on_segment(at(11.0, 0.0), a, b) == Ok(false));
+        assert!(is_on_segment(a, a, a) == Ok(true));
+
+        // The ray from the first two passes through a vertex.
+        let (xs, ys) = ([0.0, 4.0, 2.0, 0.0], [0.0, 2.0, 4.0, 0.0]);
+        assert!(place_after(Place::Exterior, at(2.0, 2.0), &xs, &ys, 0..3) == Ok(Place::Interior));
+        assert!(place_after(Place::Exterior, at(0.0, 2.0), &xs, &ys, 0..3) == Ok(Place::Exterior));
+        assert!(place_after(Place::Exterior, at(2.0, 1.0), &xs, &ys, 0..3) == Ok(Place::Boundary));
+
+        assert!(is_ccw(&[0.0, 4.0, 4.0, 0.0, 0.0], &[0.0, 0.0, 4.0, 4.0, 0.0]) == Ok(true));
+        assert!(is_ccw(&[0.0, 0.0, 4.0, 4.0, 0.0], &[0.0, 4.0, 4.0, 0.0, 0.0]) == Ok(false));
+    }
+
+    /// Without the filter, one segment at a time.
+    #[partial]
+    fn one_by_one(p: Point, xs: &[f64], ys: &[f64], segments: Range<usize>) -> (Result<Place, NonFinite>, Result<bool, NonFinite>) {
+        let (mut place, mut on) = (Ok(Place::Exterior), Ok(false));
+        for i in segments {
+            let (a, b) = (vertex(xs, ys, i), vertex(xs, ys, i.saturating_add(1)));
+            if let Ok(so_far) = place {
+                if so_far != Place::Boundary {
+                    place = match ray(p, a, b) {
+                        Ok(Ray::Misses) => place,
+                        Ok(Ray::Crosses) if so_far == Place::Exterior => Ok(Place::Interior),
+                        Ok(Ray::Crosses) => Ok(Place::Exterior),
+                        Ok(Ray::StartsOn) => Ok(Place::Boundary),
+                        Err(error) => Err(error),
+                    };
+                }
+            }
+            if on == Ok(false) {
+                on = is_on_segment(p, a, b);
+            }
+        }
+        (place, on)
+    }
+
+    #[test]
+    #[partial]
+    fn lanes_change_nothing() {
+        // Few values, so that many points are on a vertex or level with one.
+        let values = [0.0, 1.0, 2.0, 3.0, 0.5, -0.0, 1.0, 2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let mut seed = 1_u64;
+        let mut next = |count: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            values[((seed >> 33) % count) as usize]
+        };
+        let (mut inside, mut on_line, mut errors) = (0_u32, 0_u32, 0_u32);
+        for round in 0..20000_usize {
+            // Most have no NaN and no infinity, which would hide the rest.
+            let count = if round % 4 == 0 { 11 } else { 8 };
+            let (mut xs, mut ys) = (Vec::new(), Vec::new());
+            for _ in 0..14 {
+                xs.push(next(count));
+                ys.push(next(count));
+            }
+            let p = Point::new(next(count), next(count));
+            let segments = round % 5..round % 14;
+            if segments.end >= xs.len() || segments.end >= ys.len() {
+                panic!("too few vertices");
+            }
+            let (place, on) = one_by_one(p, &xs, &ys, segments.clone());
+            assert!(place_after(Place::Exterior, p, &xs, &ys, segments.clone()) == place);
+            assert!(is_on_one(p, &xs, &ys, segments) == on);
+            if place == Ok(Place::Interior) {
+                inside = inside.wrapping_add(1);
+            }
+            if on == Ok(true) {
+                on_line = on_line.wrapping_add(1);
+            }
+            if place.is_err() {
+                errors = errors.wrapping_add(1);
+            }
+        }
+        assert!(inside > 100 && on_line > 100 && errors > 100);
+
+        // The filter does skip: these are all left of the first point, and right of the second one.
+        let (xs, ys) = ([1.0, 2.0, 1.0, 2.0, 1.0], [0.0, 1.0, 2.0, 3.0, 4.0]);
+        assert!(are_clear(Point::new(3.0, 2.0), &xs, &ys, 0, true));
+        assert!(are_clear(Point::new(0.0, 2.0), &xs, &ys, 0, false));
+        assert!(!are_clear(Point::new(0.0, 2.0), &xs, &ys, 0, true));
+    }
+}

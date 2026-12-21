@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from RattleGenerated.Prelude use length, ⊤
+from Rattle.relate.crate.given use engine-shared_edges-given
+
+abbrev pub engine-shared_edges {𝓁} : engine-shared_edges-given {𝓁, _}
+engine-shared_edges = record {
+  loop-start = λ now. now.start ≤ length now.all;
+  loop-start-measure = λ now. length now.all - now.start;
+  loop-end = λ now. (now.end-initial ≤ now.end) × (now.end ≤ length now.all);
+  loop-end-measure = λ now. length now.all - now.end;
+  loop-around = λ _. ⊤;
+}

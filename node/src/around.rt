@@ -1,0 +1,323 @@
+//! The places around one point where A and B meet.
+
+use crate::section::Section;
+use geometry::key::{Key, point_of};
+use index::sort::sort;
+use robust::{NonFinite, Point, compare_angles};
+use rules::Place::{self, Boundary, Exterior, Interior};
+use std::cmp::Ordering;
+
+/// Where a direction is in one geometry: on it, and just to its left and right.
+#[derive(Clone, Copy)]
+struct Sides {
+    /// Whether an edge of the geometry goes this way. If not, the rest comes from the edges around it.
+    has_edge: bool,
+    on_boundary: bool,
+    on: Option<Place>,
+    left: Option<Place>,
+    right: Option<Place>,
+}
+
+const UNKNOWN: Sides = Sides { has_edge: false, on_boundary: false, on: None, left: None, right: None };
+
+/// What an edge adds in its direction. The inside of a polygon is to the right of its shell.
+#[derive(Clone, Copy)]
+enum Adds {
+    Line,
+    AreaIn,
+    AreaOut,
+}
+
+impl Sides {
+    fn add(&mut self, what: Adds) {
+        let (on, left, right) = match what {
+            Adds::Line => (Interior, Exterior, Exterior),
+            Adds::AreaIn => (Boundary, Interior, Exterior),
+            Adds::AreaOut => (Boundary, Exterior, Interior),
+        };
+        let on_boundary = on == Boundary;
+        if !self.has_edge {
+            *self = Sides { has_edge: true, on_boundary, on: Some(on), left: Some(left), right: Some(right) };
+            return;
+        }
+        if on_boundary && !self.on_boundary {
+            self.on_boundary = true;
+            self.on = Some(Boundary);
+        }
+        if self.left != Some(Interior) {
+            self.left = Some(left);
+        }
+        if self.right != Some(Interior) {
+            self.right = Some(right);
+        }
+    }
+
+    fn set_inside(&mut self) {
+        self.on = Some(Interior);
+        self.left = Some(Interior);
+        self.right = Some(Interior);
+    }
+}
+
+/// A direction in which edges leave a node.
+#[derive(Clone, Copy)]
+struct Edge {
+    towards: Point,
+    /// In A, and in B.
+    sides: [Sides; 2],
+}
+
+/// The place in A and in B, or None if an edge of one of them is missing here, so that the place isn't known.
+pub type Both = Option<(Place, Place)>;
+
+/// Gives the places of each direction at one node, first on it, then to its left and right.
+///
+/// The sections are those of `in_order`. `is_inside` says if the node is inside a polygon of A, or of B, that it
+/// isn't on.
+pub fn places(sections: &[Section], is_inside: [bool; 2]) -> Result<Vec<[Both; 3]>, NonFinite> {
+    let mut all = edges(sections)?;
+    for of in 0..2 {
+        if is_inside[of] {
+            for i in 0..all.len() {
+                all[i].sides[of].set_inside();
+            }
+        } else {
+            fill(&mut all, of);
+        }
+    }
+    let mut places = Vec::new();
+    for edge in &all {
+        let [a, b] = edge.sides;
+        places.push([both(a.on, b.on), both(a.left, b.left), both(a.right, b.right)]);
+    }
+    Ok(places)
+}
+
+fn both(of_a: Option<Place>, of_b: Option<Place>) -> Both {
+    match (of_a, of_b) {
+        (Some(a), Some(b)) => Some((a, b)),
+        _ => None,
+    }
+}
+
+/// Whether the polygons of A leave no gap around a node on their boundary.
+pub fn is_covered(sections: Vec<Section>) -> Result<bool, NonFinite> {
+    for edge in &edges(&in_order(sections))? {
+        if edge.sides[0].left == Some(Exterior) || edge.sides[0].right == Some(Exterior) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn in_order(mut sections: Vec<Section>) -> Vec<Section> {
+    sort(&mut sections, &mut |one: &Section, other: &Section| one.compare(other) == Ordering::Less);
+    sections
+}
+
+fn edges(sections: &[Section]) -> Result<Vec<Edge>, NonFinite> {
+    let mut all = Vec::new();
+    let mut start = 0;
+    while start < sections.len() {
+        let mut end = start + 1;
+        while end < sections.len() && sections[start].is_area && sections[start].is_same_element(&sections[end]) {
+            end += 1;
+        }
+        for section in &corners(&sections[start..end])? {
+            add_section(&mut all, section)?;
+        }
+        start = end;
+    }
+    Ok(all)
+}
+
+/// A direction without an edge of a geometry is where the last edge before it has its left side.
+fn fill(all: &mut [Edge], of: usize)
+    requires { of < 2 }
+{
+    let mut start = 0;
+    while start < all.len() && !all[start].sides[of].has_edge {
+        start += 1;
+    }
+    if start == all.len() {
+        return;
+    }
+    let mut place = all[start].sides[of].left;
+    for step in 1..all.len() {
+        let at = onward(start, step, all.len());
+        let sides = &mut all[at].sides[of];
+        sides.left = sides.left.or(place);
+        sides.right = sides.right.or(place);
+        sides.on = sides.on.or(place);
+        place = sides.left;
+    }
+}
+
+/// The place some steps on in a circle.
+fn onward(at: usize, steps: usize, len: usize) -> usize
+    requires { (at < len) × (steps ≤ len) }
+    ensures { result < len }
+{
+    if steps < len - at { at + steps } else { steps - (len - at) }
+}
+
+fn add_section(all: &mut Vec<Edge>, section: &Section) -> Result<(), NonFinite> {
+    let of = if section.is_b { 1 } else { 0 };
+    if !section.is_area {
+        if let Some(before) = section.before {
+            add(all, section.node, before, of, Adds::Line)?;
+        }
+        if let Some(after) = section.after {
+            add(all, section.node, after, of, Adds::Line)?;
+        }
+        return Ok(());
+    }
+    let (Some(before), Some(after)) = (section.before, section.after) else {
+        return Ok(());
+    };
+    let mut from = add(all, section.node, before, of, Adds::AreaIn)?;
+    let len = all.len();
+    let to = add(all, section.node, after, of, Adds::AreaOut)?;
+    if all.len() > len && to <= from {
+        from += 1;
+    }
+
+    // What is between the two is inside the polygon. So is each of the two, if another polygon continues there.
+    let len = all.len();
+    for step in 1..len {
+        let at = onward(from, step, len);
+        if at == to {
+            break;
+        }
+        all[at].sides[of].set_inside();
+    }
+    if all[onward(from, len - 1, len)].sides[of].left == Some(Interior) {
+        all[from].sides[of].set_inside();
+    }
+    if all[onward(to, 1, len)].sides[of].right == Some(Interior) {
+        all[to].sides[of].set_inside();
+    }
+    Ok(())
+}
+
+/// Directions with the same angle are one edge. Rounding can make angles equal that aren't, so it matters
+/// that each edge is compared in turn, as in GEOS. Returns the place of the edge.
+fn add(all: &mut Vec<Edge>, node: Key, towards: Key, of: usize, what: Adds) -> Result<usize, NonFinite>
+    requires { of < 2 }
+    ensures { length all.old ≤ length all.new × ((at : ℕ) → result ≡ Ok at → at < length all.new) }
+{
+    let towards = point_of(towards);
+    let mut place = all.len();
+    for i in 0..all.len() {
+        match compare_angles(point_of(node), all[i].towards, towards)? {
+            Ordering::Less => {}
+            Ordering::Equal => {
+                all[i].sides[of].add(what);
+                return Ok(i);
+            }
+            Ordering::Greater => {
+                place = i;
+                break;
+            }
+        }
+    }
+    let mut edge = Edge { towards, sides: [UNKNOWN; 2] };
+    edge.sides[of].add(what);
+    all.insert(place, edge);
+    Ok(place)
+}
+
+/// If several rings of one polygon pass through a node, the sections between its inside and its outside, so that each
+/// one is a corner of the inside. Otherwise the section itself.
+fn corners(group: &[Section]) -> Result<Vec<Section>, NonFinite> {
+    if group.len() == 1 {
+        return Ok(group.to_vec());
+    }
+    let mut all = group.to_vec();
+    let mut result = Ok(());
+    sort(&mut all, &mut |one: &Section, other: &Section| {
+        let (Some(p), Some(q)) = (one.before, other.before) else {
+            return false;
+        };
+        match compare_angles(point_of(one.node), point_of(p), point_of(q)) {
+            Ok(order) => order == Ordering::Less,
+            Err(error) => {
+                result = Err(error);
+                false
+            }
+        }
+    });
+    result?;
+    all.dedup_by(|one, other| one.compare(other) == Ordering::Equal);
+    let len = all.len();
+    if len <= 1 {
+        return Ok(all);
+    }
+
+    let mut result = Vec::new();
+    let mut shell = 0;
+    while shell < len && all[shell].ring != 0 {
+        shell += 1;
+    }
+    if shell == len {
+        // The inside is between each hole and the next one.
+        for i in 0..len {
+            result.push(Section { after: all[onward(i, 1, len)].after, ring: 0, ..all[i] });
+        }
+        return Ok(result);
+    }
+    let mut of_shell = all[shell];
+    let mut before = of_shell.before;
+    for step in 0..len {
+        let next = all[onward(shell, step + 1, len)];
+        if next.ring == 0 {
+            result.push(Section { before, ..of_shell });
+            of_shell = next;
+            before = next.before;
+        } else {
+            result.push(Section { before, after: next.after, ..of_shell });
+            before = next.before;
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geometry::key::key_of;
+
+    #[partial]
+    fn line(is_b: bool, from: (f64, f64), to: (f64, f64)) -> Section {
+        let key = |at: (f64, f64)| Some(key_of(Point::new(at.0, at.1)));
+        Section {
+            node: key_of(Point::new(0.0, 0.0)),
+            is_b,
+            is_area: false,
+            element: 0,
+            ring: 0,
+            before: key(from),
+            after: key(to),
+            area: None,
+            is_at_vertex: false,
+        }
+    }
+
+    #[partial]
+    #[test]
+    fn lines_that_cross_leave_four_directions() {
+        let (a, b) = (line(false, (-1.0, 0.0), (1.0, 0.0)), line(true, (0.0, -1.0), (0.0, 1.0)));
+        let Ok(found) = places(&[a, b], [false, false]) else { panic!("this is finite") };
+        let (of_a, of_b, outside) = (Some((Interior, Exterior)), Some((Exterior, Interior)), Some((Exterior, Exterior)));
+        assert!(found == [[of_a, outside, outside], [of_b, outside, outside], [of_a, outside, outside], [of_b, outside, outside]]);
+    }
+
+    /// The engine never asks this, as it only looks at nodes where both have an edge.
+    #[partial]
+    #[test]
+    fn a_place_stays_unknown_without_an_edge() {
+        let a = line(false, (-1.0, 0.0), (1.0, 0.0));
+        let Ok(found) = places(&[a], [false, false]) else { panic!("this is finite") };
+        assert!(found == [[None; 3]; 2]);
+    }
+}

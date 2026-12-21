@@ -1,0 +1,25 @@
+//! Reads a geometry by an index that no proof shows to be in range.
+
+use edges::stop::{Stop, item};
+use geometry::geom::{Geom, Ring};
+use robust::Point;
+
+#[inline]
+pub fn vertex(geom: &Geom, i: usize) -> Result<Point, Stop> {
+    if i < geom.xs.len() { Ok(Point::new(geom.xs[i], geom.ys[i])) } else { Err(Stop::Fault) }
+}
+
+/// The coordinates of a line or ring.
+#[inline]
+pub fn coordinates(geom: &Geom, ring: usize) -> Result<(&[f64], &[f64]), Stop> {
+    if ring >= geom.rings.len() {
+        return Err(Stop::Fault);
+    }
+    let Ring { first, len, .. } = geom.rings[ring];
+    Ok((&geom.xs[first..first + len], &geom.ys[first..first + len]))
+}
+
+/// The first vertex of an element that has one of its own.
+pub fn first_vertex(geom: &Geom, at: usize) -> Result<usize, Stop> {
+    Ok(item(&geom.rings, item(&geom.elems, at)?.first_ring)?.first)
+}

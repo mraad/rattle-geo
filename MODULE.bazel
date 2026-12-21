@@ -1,0 +1,5 @@
+"""OGC spatial predicates in Rattle. user.bazelrc says where Rattle is; see README.md."""
+
+module(name = "rattle-geo")
+
+bazel_dep(name = "rattle")

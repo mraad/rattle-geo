@@ -1,0 +1,574 @@
+//! Answers one question about two geometries, by the rules of RelateNG.
+
+use crate::rectangle;
+use edges::meet::{Indexed, sections};
+use edges::stop::{Stop, item};
+use geometry::envelope::Envelope;
+use geometry::geom::{Geom, Kind, Ring};
+use geometry::key::key_of;
+use geometry::points::Points;
+use locate::locator::Locator;
+use locate::reading::{first_vertex, vertex};
+use node::around::{Both, in_order, places};
+use robust::NonFinite;
+use node::section::Section;
+use rules::{A, Dim, L, Matrix, NONE, P, Pattern, Place, Rule, early, is_symbol, value};
+use std::cell::OnceCell;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// A pattern has a length other than nine, or a symbol that isn't one of `TtFf012*`.
+    BadPattern,
+    /// A collection with an empty line and no other line was compared with an empty geometry.
+    /// GEOS crashes here: https://github.com/libgeos/geos/issues/1594
+    EmptyLine,
+    /// The answer depends on a point that isn't finite.
+    NonFinite,
+    /// A fault in this library. It never came up in a test.
+    Fault,
+}
+
+impl From<NonFinite> for Error {
+    fn from(_: NonFinite) -> Error {
+        Error::NonFinite
+    }
+}
+
+impl From<Stop> for Error {
+    fn from(stop: Stop) -> Error {
+        match stop {
+            Stop::NonFinite => Error::NonFinite,
+            Stop::Fault => Error::Fault,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Predicate {
+    Intersects,
+    Disjoint,
+    Equals,
+    Touches,
+    Crosses,
+    Within,
+    Contains,
+    Overlaps,
+    Covers,
+    CoveredBy,
+}
+
+/// What the engine asks of a geometry before it looks at single points.
+#[derive(Drop)]
+struct Input<'a> {
+    geom: &'a Geom,
+    envelope: Envelope,
+    /// The dimension of its types, which counts empty members too.
+    declared: Dim,
+    /// The dimension of what isn't empty. A line of length zero is a point here, but only if `declared` is
+    /// L: as in GEOS, an empty polygon beside it makes it a line again.
+    real: Dim,
+    has_edges: bool,
+    index: Option<Index<'a>>,
+}
+
+/// What a prepared geometry keeps from one question to the next.
+#[derive(Drop)]
+struct Index<'a> {
+    locator: Locator<'a>,
+    /// Filled when it is first needed.
+    edges: OnceCell<Result<Indexed, Stop>>,
+}
+
+impl Input<'_> {
+    fn new(geom: &Geom) -> Input<'_> {
+        let (declared, full) = (geom.dimension(false), geom.dimension(true));
+        let real = if full != NONE && declared == L && geom.has_no_length() { P } else { full };
+        Input { geom, envelope: geom.elems[0].envelope, declared, real, has_edges: full > P, index: None }
+    }
+}
+
+/// A geometry with an index, for many questions. The answers are the same as without.
+#[derive(Drop)]
+pub struct Prepared<'a>(Input<'a>);
+
+impl Prepared<'_> {
+    pub fn new(geom: &Geom) -> Prepared<'_> {
+        let mut input = Input::new(geom);
+        input.index = Some(Index { locator: Locator::prepared(geom), edges: OnceCell::new() });
+        Prepared(input)
+    }
+
+    pub fn relate(&self, b: &Geom) -> Result<Matrix, Error> {
+        matrix(&self.0, &Input::new(b), None)
+    }
+
+    /// With the prepared geometry as A.
+    pub fn test(&self, predicate: Predicate, b: &Geom) -> Result<bool, Error> {
+        answer(predicate, &self.0, &Input::new(b))
+    }
+
+    /// Whether the matrix matches a pattern, as for [`relate_pattern`].
+    pub fn relate_pattern(&self, b: &Geom, pattern: &[u8]) -> Result<bool, Error> {
+        matches(&self.0, &Input::new(b), pattern)
+    }
+}
+
+/// The intersection matrix.
+pub fn relate(a: &Geom, b: &Geom) -> Result<Matrix, Error> {
+    matrix(&Input::new(a), &Input::new(b), None)
+}
+
+pub fn test(predicate: Predicate, a: &Geom, b: &Geom) -> Result<bool, Error> {
+    answer(predicate, &Input::new(a), &Input::new(b))
+}
+
+fn answer(predicate: Predicate, a: &Input<'_>, b: &Input<'_>) -> Result<bool, Error> {
+    let rule = match predicate {
+        Predicate::Intersects => Rule::Intersects,
+        Predicate::Disjoint => Rule::Disjoint,
+        Predicate::Equals => Rule::Equals,
+        Predicate::Touches => Rule::Touches,
+        Predicate::Crosses => Rule::Crosses,
+        Predicate::Within => Rule::Within,
+        Predicate::Contains => Rule::Contains,
+        Predicate::Overlaps => Rule::Overlaps,
+        Predicate::Covers => Rule::Covers,
+        Predicate::CoveredBy => Rule::CoveredBy,
+    };
+    if let Some(answer) = settled(rule, a, b) {
+        return Ok(answer);
+    }
+    if predicate == Predicate::Intersects {
+        if rectangle::is_rectangle(a.geom) {
+            return Ok(rectangle::intersects(a.geom, b.geom, None)?);
+        }
+        if rectangle::is_rectangle(b.geom) {
+            let at_a = match &a.index {
+                Some(index) => Some(&index.locator),
+                None => None,
+            };
+            return Ok(rectangle::intersects(b.geom, a.geom, at_a)?);
+        }
+    }
+    Ok(value(rule, &matrix(a, b, Some(rule))?, a.real, b.real))
+}
+
+/// Whether the matrix matches a pattern such as `T*F**F***`.
+///
+/// As in GEOS, a pattern of another length is no error if the envelopes already give the answer.
+pub fn relate_pattern(a: &Geom, b: &Geom, pattern: &[u8]) -> Result<bool, Error> {
+    matches(&Input::new(a), &Input::new(b), pattern)
+}
+
+fn matches(a: &Input<'_>, b: &Input<'_>, pattern: &[u8]) -> Result<bool, Error> {
+    let mut symbols = [b'F'; 9];
+    for i in 0..9 {
+        if i < pattern.len() {
+            if !is_symbol(pattern[i]) {
+                return Err(Error::BadPattern);
+            }
+            symbols[i] = pattern[i];
+        }
+    }
+    let rule = Rule::Pattern(Pattern::new(symbols));
+    if let Some(answer) = settled(rule, a, b) {
+        return Ok(answer);
+    }
+    if pattern.len() != 9 {
+        return Err(Error::BadPattern);
+    }
+    Ok(value(rule, &matrix(a, b, Some(rule))?, a.real, b.real))
+}
+
+/// The answer, if the envelopes and the dimensions are enough for it.
+fn settled(rule: Rule, a: &Input<'_>, b: &Input<'_>) -> Option<bool> {
+    let can_cover = |this: Dim, other: Dim| this >= other || (this == P && other == L);
+    let meet = a.envelope.meets(&b.envelope);
+    let possible = match rule {
+        Rule::Disjoint => return if meet { None } else { Some(true) },
+        Rule::Equals if a.envelope.is_null() && b.envelope.is_null() => return Some(true),
+        Rule::Equals => a.envelope.equals(&b.envelope),
+        Rule::Contains | Rule::Covers => a.envelope.covers(&b.envelope) && can_cover(a.real, b.real),
+        Rule::Within | Rule::CoveredBy => b.envelope.covers(&a.envelope) && can_cover(b.real, a.real),
+        Rule::Intersects => meet,
+        Rule::Touches => meet && !(a.real == P && b.real == P),
+        Rule::Crosses => meet && !(a.real == b.real && (a.real == P || a.real == A)),
+        Rule::Overlaps => meet && a.real == b.real,
+        Rule::Pattern(pattern) => meet || !pattern.needs_meeting(),
+    };
+    if possible { None } else { Some(false) }
+}
+
+/// Whether a predicate asks if A leaves B, and if B leaves A. If not, GEOS skips some line ends, which can
+/// change the answer for a line of length zero.
+fn looks_outside(rule: Option<Rule>) -> [bool; 2] {
+    match rule {
+        Some(Rule::Intersects | Rule::Disjoint) => [false, false],
+        Some(Rule::Within | Rule::CoveredBy) => [true, false],
+        Some(Rule::Contains | Rule::Covers) => [false, true],
+        _ => [true, true],
+    }
+}
+
+/// The matrix found so far, and the question it is for.
+#[derive(Drop)]
+struct Found {
+    matrix: Matrix,
+    rule: Option<Rule>,
+    a: Dim,
+    b: Dim,
+}
+
+impl Found {
+    /// Whether the answer is settled. GEOS asks this only at some places, and an error before the next one counts.
+    /// So the engine has to ask at the same places.
+    fn is_known(&self) -> bool {
+        match self.rule {
+            Some(rule) => early(rule, &self.matrix, self.a, self.b).is_some(),
+            None => false,
+        }
+    }
+
+    /// `own` is the place in B if `is_b` is set, and else in A.
+    fn raise(&mut self, is_b: bool, own: Place, other: Place, dim: Dim) {
+        let (a, b) = if is_b { (other, own) } else { (own, other) };
+        self.matrix.raise(a, b, dim);
+    }
+
+    fn raise_both(&mut self, places: Both, dim: Dim) -> Result<(), Error> {
+        match places {
+            Some((a, b)) => {
+                self.matrix.raise(a, b, dim);
+                Ok(())
+            }
+            None => Err(Error::Fault),
+        }
+    }
+}
+
+/// The matrix, or as much of it as settles a predicate.
+fn matrix(a: &Input<'_>, b: &Input<'_>, rule: Option<Rule>) -> Result<Matrix, Error> {
+    let mut found = Found { matrix: Matrix::new(), rule, a: a.real, b: b.real };
+    let with_nan = a.geom.has_nan || b.geom.has_nan;
+    if a.real == P && b.real == P {
+        points(a.geom, b.geom, with_nan, &mut found.matrix);
+        return Ok(found.matrix);
+    }
+    let (fresh_a, fresh_b);
+    let at_a = match &a.index {
+        // Without a NaN of its own, its sets of points aren't ready for one in the other geometry.
+        Some(index) if with_nan == a.geom.has_nan => &index.locator,
+        _ => {
+            fresh_a = Locator::new(a.geom, with_nan);
+            &fresh_a
+        }
+    };
+    fresh_b = Locator::new(b.geom, with_nan);
+    let at_b = &fresh_b;
+    around(a, at_a, b, false, &mut found)?;
+    around(b, at_b, a, true, &mut found)?;
+    let outside = looks_outside(rule);
+    ends(b, at_b, a, at_a, outside[1], true, &mut found)?;
+    if !found.is_known() {
+        ends(a, at_a, b, at_b, outside[0], false, &mut found)?;
+    }
+    if !found.is_known() && a.has_edges && b.has_edges {
+        shared_edges((a, at_a), (b, at_b), &mut found)?;
+    }
+    Ok(found.matrix)
+}
+
+/// What edges share.
+fn shared_edges(
+    (a, at_a): (&Input<'_>, &Locator<'_>),
+    (b, at_b): (&Input<'_>, &Locator<'_>),
+    found: &mut Found,
+) -> Result<(), Error> {
+    let with_own = !matches!(found.rule, Some(Rule::Intersects | Rule::Disjoint))
+        && !(a.geom.is_one_polygon_without_holes() && b.geom.is_one_polygon_without_holes());
+    let prepared = match &a.index {
+        Some(index) if a.geom.is_finite && a.envelope.meets(&b.envelope) => {
+            if index.edges.get().is_none() {
+                let _ = index.edges.set(Indexed::new(a.geom));
+            }
+            match index.edges.get() {
+                Some(Ok(edges)) => Some(edges),
+                Some(Err(stop)) => return Err(Error::from(*stop)),
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    let all = sections(a.geom, prepared, b.geom, with_own, &mut |of_a, of_b| -> Result<bool, Stop> {
+        if of_a.is_area && of_b.is_area && of_a.crosses(of_b)? {
+            found.raise(false, Place::Interior, Place::Interior, A);
+        }
+        let (place, other) = (at_a.locate_node(of_a.node, of_a.area)?, at_b.locate_node(of_b.node, of_b.area)?);
+        found.raise(false, place, other, P);
+        Ok(found.is_known())
+    })?;
+    if found.is_known() {
+        return Ok(());
+    }
+    let mut start = 0;
+    while start < all.len() {
+        let node = all[start].node;
+        let mut end = start + 1;
+        while end < all.len() && all[end].node == node {
+            end += 1;
+        }
+        let here = &all[start..end];
+        start = end;
+        if !has_one(here, false) || !has_one(here, true) {
+            continue;
+        }
+        let here = in_order(here.to_vec());
+        let is_inside =
+            [at_a.is_node_inside(node, area_of(&here, false))?, at_b.is_node_inside(node, area_of(&here, true))?];
+        for &around in &places(&here, is_inside)? {
+            let [on, left, right] = around;
+            found.raise_both(on, L)?;
+            if a.declared == A && b.declared == A {
+                found.raise_both(left, A)?;
+                found.raise_both(right, A)?;
+            }
+        }
+        if found.is_known() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn has_one(sections: &[Section], is_b: bool) -> bool {
+    for section in sections {
+        if section.is_b == is_b {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first element with an area at a node, in one of the geometries.
+fn area_of(sections: &[Section], is_b: bool) -> Option<usize> {
+    for section in sections {
+        if section.is_b == is_b && section.area.is_some() {
+            return section.area;
+        }
+    }
+    None
+}
+
+/// What of a geometry has to be outside the other one, by their dimensions. All of it is if the other one is
+/// empty, and GEOS goes by the declared dimension there.
+fn around(
+    it: &Input<'_>,
+    at_it: &Locator<'_>,
+    other: &Input<'_>,
+    is_b: bool,
+    found: &mut Found,
+) -> Result<(), Error> {
+    if it.real == NONE || (other.real != NONE && it.real <= other.real) {
+        return Ok(());
+    }
+    let dim = if other.real == NONE { it.declared } else { it.real };
+    found.raise(is_b, Place::Interior, Place::Exterior, dim);
+    if dim == A && other.real != L {
+        found.raise(is_b, Place::Boundary, Place::Exterior, L);
+    }
+    if dim == L && other.real == NONE {
+        if !it.geom.has_line() {
+            return Err(Error::EmptyLine);
+        }
+        if at_it.has_line_boundary() {
+            found.raise(is_b, Place::Boundary, Place::Exterior, P);
+        }
+    }
+    Ok(())
+}
+
+/// Compares the points of a geometry, the ends of its lines and one vertex of each of its rings with
+/// another geometry. `is_b` says that they are of B.
+fn ends(
+    from: &Input<'_>,
+    at_from: &Locator<'_>,
+    to: &Input<'_>,
+    at_to: &Locator<'_>,
+    looks_outside: bool,
+    is_b: bool,
+    found: &mut Found,
+) -> Result<(), Error> {
+    use Place::{Boundary, Exterior, Interior};
+    let geom = from.geom;
+    let mut points = Vec::new();
+    for at in 0..geom.elems.len() {
+        let elem = geom.elems[at];
+        if elem.kind == Kind::Point && !elem.is_empty {
+            points.push(first_vertex(geom, at)?);
+        }
+    }
+    if from.real > P {
+        // All of them first, so that an error here comes before an answer.
+        let mut alone = Vec::new();
+        for &vertex in &points {
+            if at_from.locate(geom, vertex)?.1 == P {
+                alone.push(vertex);
+            }
+        }
+        points = alone;
+    }
+    for &vertex in &points {
+        let (place, dim) = place_of(geom, vertex, to, at_to)?;
+        found.raise(is_b, Interior, place, P);
+        if dim == A && to.real != NONE {
+            found.raise(is_b, Exterior, Interior, A);
+            found.raise(is_b, Exterior, Boundary, L);
+        }
+        if found.is_known() {
+            return Ok(());
+        }
+    }
+    if !at_to.has_areas() && !looks_outside {
+        return Ok(());
+    }
+
+    // Once something is outside, GEOS skips what is far away. This can lose a boundary: see known.md.
+    let mut is_outside = false;
+    for at in 0..geom.elems.len() {
+        let elem = geom.elems[at];
+        if !elem.kind.is_line() || elem.is_empty || (is_outside && !elem.envelope.meets(&to.envelope)) {
+            continue;
+        }
+        let Ring { first, len, .. } = item(&geom.rings, elem.first_ring)?;
+        let last = first.saturating_add(len.saturating_sub(1));
+        let ends = if vertex(geom, first)?.is_at(vertex(geom, last)?) { 1 } else { 2 };
+        for end in 0..ends {
+            let vertex = if end == 0 { first } else { last };
+            if let Some(own) = at_from.locate_line_end(vertex)? {
+                let (place, dim) = place_of(geom, vertex, to, at_to)?;
+                found.raise(is_b, own, place, P);
+                if dim == L && place == Exterior && to.real != NONE {
+                    found.raise(is_b, Interior, Exterior, L);
+                }
+                if dim == A && place != Boundary && to.real != NONE {
+                    found.raise(is_b, Interior, place, L);
+                    found.raise(is_b, Exterior, place, A);
+                }
+                is_outside |= place == Exterior;
+            }
+            if found.is_known() {
+                return Ok(());
+            }
+        }
+    }
+
+    if to.declared < L {
+        return Ok(());
+    }
+    let mut is_outside = false;
+    for at in 0..geom.elems.len() {
+        let elem = geom.elems[at];
+        if elem.kind != Kind::Polygon || elem.is_empty || (is_outside && !elem.envelope.meets(&to.envelope)) {
+            continue;
+        }
+        for number in 0..elem.rings {
+            let ring = geom.rings[elem.first_ring + number];
+            if ring.len == 0 {
+                continue;
+            }
+            let own = at_from.locate_node(key_of(vertex(geom, ring.first)?), None)?;
+            let (place, dim) = place_of(geom, ring.first, to, at_to)?;
+            if place == Exterior {
+                found.raise(is_b, Interior, Exterior, A);
+                if own == Boundary {
+                    found.raise(is_b, Boundary, Exterior, L);
+                }
+                is_outside = true;
+            } else if dim < A {
+                found.raise(is_b, own, place, P);
+                if own == Interior || dim == P {
+                    found.raise(is_b, Interior, Exterior, A);
+                }
+                if own == Boundary && dim == P {
+                    found.raise(is_b, Boundary, Exterior, L);
+                }
+            } else if place == Interior {
+                found.raise(is_b, Interior, Interior, A);
+                if own == Boundary {
+                    found.raise(is_b, Boundary, Interior, L);
+                    found.raise(is_b, Exterior, Interior, A);
+                }
+            } else if own == Boundary {
+                found.raise(is_b, Boundary, Boundary, P);
+            } else {
+                found.raise(is_b, Interior, Interior, A);
+                found.raise(is_b, Interior, Boundary, L);
+                found.raise(is_b, Interior, Exterior, A);
+            }
+            if found.is_known() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The place in a geometry of a vertex of the other one, and the dimension of what is there. Outside, that is the
+/// declared one.
+fn place_of(of: &Geom, vertex: usize, to: &Input<'_>, at_to: &Locator<'_>) -> Result<(Place, Dim), Error> {
+    let (place, dim) = at_to.locate(of, vertex)?;
+    Ok((place, if place == Place::Exterior { to.declared } else { dim }))
+}
+
+/// Both are sets of points, so the matrix says which of them are in both, only in A and only in B.
+fn points(a: &Geom, b: &Geom, with_nan: bool, m: &mut Matrix) {
+    let a = Points::from_list(a.point_keys(), with_nan);
+    let b = Points::from_list(b.point_keys(), with_nan).list();
+    // With a NaN, points can be equal in one direction only, so GEOS's way of counting matters.
+    let mut shared = 0_usize;
+    for &point in &b {
+        if a.has(point) {
+            shared = shared.saturating_add(1);
+        }
+    }
+    if shared > 0 {
+        m.raise(Place::Interior, Place::Interior, P);
+    }
+    if shared < a.list().len() {
+        m.raise(Place::Interior, Place::Exterior, P);
+    }
+    if shared < b.len() {
+        m.raise(Place::Exterior, Place::Interior, P);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geometry::geom::Builder;
+
+    #[partial]
+    fn point(x: f64) -> Geom {
+        let mut to = Builder::new();
+        to.begin(Kind::Point);
+        to.ring();
+        to.vertex(x, 0.0);
+        to.end();
+        match to.finish() {
+            Ok(geom) => geom,
+            Err(_) => panic!("this is a point"),
+        }
+    }
+
+    #[partial]
+    #[test]
+    fn a_pattern_has_nine_symbols() {
+        let (here, there) = (point(1.0), point(2.0));
+        assert!(relate_pattern(&here, &here, b"0FFFFFFF2") == Ok(true));
+        assert!(relate_pattern(&here, &here, b"0FFFFFFF") == Err(Error::BadPattern));
+        assert!(relate_pattern(&here, &here, b"0FFFFFFF2*") == Err(Error::BadPattern));
+        // The envelopes settle these, but a bad symbol among the first nine is always an error.
+        assert!(relate_pattern(&here, &there, b"0FFFFFFF2*") == Ok(false));
+        assert!(relate_pattern(&here, &there, b"0FFFFFFFX") == Err(Error::BadPattern));
+    }
+}

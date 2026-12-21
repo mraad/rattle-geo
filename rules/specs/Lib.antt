@@ -1,0 +1,120 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, max, not, true, ℕ, ◌&&◌, ◌*◌,
+    ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.rules.types use
+    Boundary, Contains, CoveredBy, Covers, Crosses, Disjoint, Equals, Exterior, Interior, Intersects,
+    Overlaps, Pattern, Place, Rule, Touches, Within
+from native.List use get_or, set
+
+-- ---- The matrix: nine dimensions, each one more than in its text
+
+abbrev pub row : Place → ℕ
+row Interior = 0
+row Boundary = 1
+row Exterior = 2
+
+abbrev pub cell : Place → Place → ℕ
+cell a b = row a * 3 + row b
+
+abbrev pub at : List ℕ → ℕ → ℕ
+at cells i = get_or cells i 0
+
+abbrev pub raise : ℕ → ℕ → List ℕ → List ℕ
+raise i dim cells = set cells i (max (at cells i) dim)
+
+-- ---- Patterns
+
+-- The codes of `*`, `T`, `F`, `0`, `1` and `2`. Any other symbol matches nothing.
+abbrev pub symbol_matches : ℕ → ℕ → Bool
+symbol_matches symbol dim =
+    cond (eqb symbol 42) true
+      (cond (eqb symbol 84) (ltb 0 dim)
+        (cond (eqb symbol 70) (eqb dim 0)
+          (cond (eqb symbol 48) (eqb dim 1)
+            (cond (eqb symbol 49) (eqb dim 2) (cond (eqb symbol 50) (eqb dim 3) false)))))
+
+abbrev pub all_match : List ℕ → List ℕ → Bool
+all_match [] _ = true
+all_match (_ ∷ _) [] = true
+all_match (symbol ∷ symbols) (dim ∷ cells) = symbol_matches symbol dim && all_match symbols cells
+
+abbrev pub limit : ℕ → ℕ
+limit symbol =
+    cond (eqb symbol 70 || eqb symbol 102) 0
+      (cond (eqb symbol 48) 1 (cond (eqb symbol 49) 2 (cond (eqb symbol 50) 3 255)))
+
+-- A `T`, or a `t`, whose cell has no set yet.
+abbrev pub is_open : ℕ → ℕ → Bool
+is_open symbol dim = (eqb symbol 84 || eqb symbol 116) && eqb dim 0
+
+abbrev pub any_exceeds : List ℕ → List ℕ → Bool
+any_exceeds [] _ = false
+any_exceeds (_ ∷ _) [] = false
+any_exceeds (symbol ∷ symbols) (dim ∷ cells) =
+    ltb (limit symbol) dim || (not (is_open symbol dim) && any_exceeds symbols cells)
+
+-- ---- Predicates, where `a` and `b` are the dimensions of the geometries
+
+abbrev pub some_of : ℕ → Bool
+some_of dim = ltb 0 dim
+
+abbrev pub meets : List ℕ → Bool
+meets m = some_of (at m 0) || some_of (at m 1) || some_of (at m 3) || some_of (at m 4)
+
+abbrev pub a_outside : List ℕ → Bool
+a_outside m = some_of (at m 2) || some_of (at m 5)
+
+abbrev pub b_outside : List ℕ → Bool
+b_outside m = some_of (at m 6) || some_of (at m 7)
+
+abbrev pub crosses_unequal : List ℕ → ℕ → ℕ → Bool
+crosses_unequal m a b =
+    (some_of a && ltb a b && some_of (at m 0) && some_of (at m 2))
+    || (some_of b && ltb b a && some_of (at m 0) && some_of (at m 6))
+
+abbrev pub overlaps : List ℕ → ℕ → ℕ → Bool
+overlaps m a b =
+    some_of a && eqb a b && some_of (at m 2) && some_of (at m 6) && ltb (cond (eqb a 2) 1 0) (at m 0)
+
+abbrev pub value : Rule → List ℕ → ℕ → ℕ → Bool
+value Intersects m _ _ = meets m
+value Disjoint m _ _ = not (meets m)
+value Equals m a b = eqb a b && some_of (at m 0) && not (a_outside m) && not (b_outside m)
+value Touches m a b =
+    some_of a && some_of b && (ltb 1 a || ltb 1 b) && not (some_of (at m 0)) && meets m
+value Crosses m a b = crosses_unequal m a b || (eqb a 2 && eqb b 2 && eqb (at m 0) 1)
+value Within m _ _ = some_of (at m 0) && not (a_outside m)
+value Contains m _ _ = some_of (at m 0) && not (b_outside m)
+value Overlaps m a b = overlaps m a b
+value Covers m _ _ = meets m && not (b_outside m)
+value CoveredBy m _ _ = meets m && not (a_outside m)
+value (Pattern pattern) m _ _ = all_match pattern.symbols m
+
+abbrev pub when : Bool → Bool → Option Bool
+when known answer = cond known (Some answer) None
+
+abbrev pub early : Rule → List ℕ → ℕ → ℕ → Option Bool
+early Intersects m _ _ = when (meets m) true
+early Disjoint m _ _ = when (meets m) false
+early Equals m _ _ = when (a_outside m || b_outside m) false
+early Touches m _ _ = when (some_of (at m 0)) false
+early Crosses m a b = cond (eqb a 2 && eqb b 2) (when (ltb 1 (at m 0)) false) (when (crosses_unequal m a b) true)
+early Within m _ _ = when (a_outside m) false
+early Contains m _ _ = when (b_outside m) false
+early Overlaps m a b = when (overlaps m a b) true
+early Covers m _ _ = when (b_outside m) false
+early CoveredBy m _ _ = when (a_outside m) false
+early (Pattern pattern) m _ _ = when (any_exceeds pattern.symbols m) false
+
+-- Whether a value occurs an odd number of times.
+abbrev pub is_odd : ℕ → List ℕ → Bool
+is_odd k [] = false
+is_odd k (x ∷ xs) = cond (eqb k x) (not (is_odd k xs)) (is_odd k xs)
+
+abbrev pub is_sorted : List ℕ → Type 0
+is_sorted xs = (i j : ℕ) → i ≤ j → j < length xs → at xs i ≤ at xs j
+
+-- Each value occurs once.
+abbrev pub is_strict : List ℕ → Type 0
+is_strict xs = (i j : ℕ) → i < j → j < length xs → at xs i < at xs j

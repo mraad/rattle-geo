@@ -1,0 +1,81 @@
+-- What keeps the indexes of a geometry in range.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, [], inl, inr, length, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_take
+from Rattle.geometry.specs use ElemsFit, RingsFit
+from Rattle.geometry.types use geom-Elem, geom-Ring
+from native.List use get_elem?, length-append, length-set, length-take, set, take
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a list holds after a push was there before, or is new.
+pub at_push : {A : Type 0} (list : List A) (new : A) (i : ℕ) {x : A}
+    → get_elem? (list ++ [ new ]) i ≡ Some x
+    → (get_elem? list i ≡ Some x) ⊎ ((i ≡ length list) × (x ≡ new))
+at_push [] new zero found = inr (grind found)
+at_push [] new (suc i) found = absurd (grind found)
+at_push (first ∷ rest) new zero found = inl found
+at_push (first ∷ rest) new (suc i) found =
+    elim (at_push rest new i found) [ inl old ↦ inl old | inr last ↦ inr (omega last.0, last.1) ]
+
+pub rings_push : (rings : List geom-Ring) (n : ℕ) (new : geom-Ring)
+    → RingsFit rings n → new.first + new.len ≤ n → RingsFit (rings ++ [ new ]) n
+rings_push rings n new old fits i ring found =
+    elim (at_push rings new i found) [
+      inl before ↦ old i ring before
+      | inr last ↦ subst (λ (it : geom-Ring). it.first + it.len ≤ n) (sym last.1) fits
+    ]
+
+pub rings_set : (rings : List geom-Ring) (n m at : ℕ) (new : geom-Ring)
+    → RingsFit rings n → n ≤ m → new.first + new.len ≤ m → RingsFit (set rings at new) m
+rings_set rings n m at new old more fits i ring found =
+    elim (at_set rings at i new found) [
+      inl same ↦ subst (λ (it : geom-Ring). it.first + it.len ≤ m) (sym same.1) fits
+      | inr other ↦ omega (old i ring other.1, more)
+    ]
+
+abbrev pub Fits : ℕ → geom-Elem → ℕ → ℕ → Type 0
+Fits i elem elems rings = (i < elem.end) × (elem.end ≤ elems) × (elem.first_ring + elem.rings ≤ rings)
+
+pub elems_push : (elems : List geom-Elem) (rings : ℕ) (new : geom-Elem)
+    → ElemsFit elems rings → Fits (length elems) new (length elems + 1) rings → ElemsFit (elems ++ [ new ]) rings
+elems_push elems rings new old fits i elem found =
+    let long : length (elems ++ [ new ]) ≡ length elems + 1 = length-append elems [ new ] in
+    elim (at_push elems new i found) [
+      inl before ↦ let it = old i elem before in (it.0, omega (it.1, long), it.2)
+      | inr last ↦
+        let it : Fits i elem (length elems + 1) rings =
+          subst (λ j. Fits j elem (length elems + 1) rings) (sym last.0)
+            (subst (λ (e : geom-Elem). Fits (length elems) e (length elems + 1) rings) (sym last.1) fits) in
+        (it.0, omega (it.1, long), it.2)
+    ]
+
+pub elems_set : (elems : List geom-Elem) (rings more at : ℕ) (new : geom-Elem)
+    → ElemsFit elems rings → rings ≤ more → Fits at new (length elems) more → ElemsFit (set elems at new) more
+elems_set elems rings more at new old up fits i elem found =
+    let long : length (set elems at new) ≡ length elems = length-set elems at new in
+    elim (at_set elems at i new found) [
+      inl same ↦
+        let it : Fits i elem (length elems) more =
+          subst (λ j. Fits j elem (length elems) more) (sym same.0)
+            (subst (λ (e : geom-Elem). Fits at e (length elems) more) (sym same.1) fits) in
+        (it.0, omega (it.1, long), it.2)
+      | inr other ↦ let it = old i elem other.1 in (it.0, omega (it.1, long), omega (it.2, up))
+    ]
+
+abbrev pub Below : List ℕ → ℕ → Type 0
+Below list n = (i at : ℕ) → get_elem? list i ≡ Some at → at < n
+
+pub below_push : (list : List ℕ) (n m new : ℕ) → Below list n → n ≤ m → new < m → Below (list ++ [ new ]) m
+below_push list n m new old up fits i at found =
+    elim (at_push list new i found) [ inl before ↦ omega (old i at before, up) | inr last ↦ omega (last.1, fits) ]
+
+pub below_take : (list : List ℕ) (n count : ℕ) → Below list n → Below (take count list) n
+below_take list n count old i at found =
+    let inside : i < length (take count list) = at_bound (take count list) i found in
+    let short : length (take count list) ≤ count = omega (length-take count list) in
+    old i at (sym (at_take list count i omega) ∙ found)
+
+-- A write to a `Vec` goes through a slice of its elements.
+pub through_slice : {A : Type 0} {old new old_slice new_slice : List A} {i : ℕ} {v : A}
+    → new_slice ≡ set old_slice i v → old_slice ≡ old → new_slice ≡ new → new ≡ set old i v
+through_slice {i = i} {v = v} write before after = sym after ∙ write ∙ ap (λ l. set l i v) before

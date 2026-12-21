@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rules.crate.given use impl-Pattern-is_exceeded-given, impl-Pattern-matches-given, odd_ones-given
+from Rattle.rules.specs use all_match, any_exceeds, at, is_odd, is_sorted, is_strict
+from native.List use drop, take
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, not, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, inl, inr, refl
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some, take_next
+from native.List use elements, get_elem?, lengths
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What is left of the lists decides.
+abbrev pub impl-Pattern-matches {𝓁} : impl-Pattern-matches-given {𝓁, _}
+impl-Pattern-matches = record {
+  loop-i = λ now.
+      (now.i ≤ 9) × (all_match now.symbols now.cells ≡ all_match (drop now.i now.symbols) (drop now.i now.cells));
+  loop-i-measure = λ now. 9 - now.i;
+}
+
+abbrev pub impl-Pattern-is_exceeded {𝓁} : impl-Pattern-is_exceeded-given {𝓁, _}
+impl-Pattern-is_exceeded = record {
+  loop-i = λ now.
+      (now.i ≤ 9) × (any_exceeds now.symbols now.cells ≡ any_exceeds (drop now.i now.symbols) (drop now.i now.cells));
+  loop-i-measure = λ now. 9 - now.i;
+}
+
+-- The values so far are in `odd` if they are odd in number, and no later value is below one of them.
+abbrev pub odd_ones {𝓁} : odd_ones-given {𝓁, _}
+odd_ones = record {
+  loop-i = λ now.
+      ((k : ℕ) → is_odd k now.odd ≡ is_odd k (take now.i now.sorted.now))
+      × (is_sorted now.sorted.now → is_strict now.odd)
+      × (is_sorted now.sorted.now → (j m : ℕ) → j < length now.odd → now.i ≤ m → m < length now.sorted.now
+         → at now.odd j ≤ at now.sorted.now m);
+}

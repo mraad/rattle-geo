@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "batch",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//geometry",
+        "//relate",
+        "//rules",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "batch_test",
+    size = "small",
+    crate = ":batch",
+)

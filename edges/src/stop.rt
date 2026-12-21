@@ -1,0 +1,26 @@
+//! Why there is no answer.
+
+use robust::NonFinite;
+
+ghost { from native.List use get_elem? };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stop {
+    NonFinite,
+    /// A fault in this library. The proofs show that it can't panic, but not that this never comes up.
+    Fault,
+}
+
+impl From<NonFinite> for Stop {
+    fn from(_: NonFinite) -> Stop {
+        Stop::NonFinite
+    }
+}
+
+/// An item of a list, where no proof says that the index is in range.
+#[inline]
+pub fn item<T: Copy>(items: &[T], at: usize) -> Result<T, Stop>
+    ensures { (it : _) → result ≡ Ok it → get_elem? items.now at ≡ Some it }
+{
+    if at < items.len() { Ok(items[at]) } else { Err(Stop::Fault) }
+}

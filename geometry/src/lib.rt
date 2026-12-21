@@ -1,0 +1,10 @@
+//! Geometries as flat arrays, the boxes around them, and points as numbers.
+//!
+//! It is proved that each index that a [`geom::Geom`] holds is in range, so that others can rely on it.
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod envelope;
+pub mod geom;
+pub mod key;
+pub mod points;
